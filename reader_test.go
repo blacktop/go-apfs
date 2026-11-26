@@ -350,21 +350,24 @@ func rangedFixtureWith(first string, owned bool) []byte {
 		le.PutUint32(r.v[76:], gid)
 		return r
 	}
-	var extra []rec
-	file3, link4 := inode(3, 7, uint16(types.REG)|0755), inode(4, 0, uint16(types.LNK)|0755)
-	if owned {
-		file3 = own(inode(3, 7, uint16(types.REG)|04755), 0, 80)
-		link4 = own(link4, 501, 20)
-		extra = []rec{
-			dirrec("tmp", 7, uint16(types.DT_DIR)),
-			own(inode(types.ROOT_DIR_INO_NUM, 0, uint16(types.DIR)|0750), 0, 80),
-			own(inode(7, 0, uint16(types.DIR)|01777), 0, 0),
-		}
-	}
-	node(7, sealedLeaf, 0, append(extra, []rec{
+	// Leaf records sort by object, then kind: the root directory's inode
+	// record, if any, comes before its directory records.
+	var rootInode []rec
+	dirrecs := []rec{
 		dirrec(first, 3, uint16(types.DT_REG)),
 		dirrec("link", 4, uint16(types.DT_LNK)),
 		dirrec("stream.cmp", 5, uint16(types.DT_REG)),
+	}
+	file3, link4 := inode(3, 7, uint16(types.REG)|0755), inode(4, 0, uint16(types.LNK)|0755)
+	var tmp []rec
+	if owned {
+		rootInode = []rec{own(inode(types.ROOT_DIR_INO_NUM, 0, uint16(types.DIR)|0750), 0, 80)}
+		dirrecs = append(dirrecs, dirrec("tmp", 7, uint16(types.DT_DIR)))
+		file3 = own(inode(3, 7, uint16(types.REG)|04755), 0, 80)
+		link4 = own(link4, 501, 20)
+		tmp = []rec{own(inode(7, 0, uint16(types.DIR)|01777), 0, 0)}
+	}
+	leaf := slices.Concat(rootInode, dirrecs, []rec{
 		file3,
 		// An embedded resource fork that the plain file never needs.
 		xattr(3, types.XATTR_RESOURCEFORK_EA_NAME, xattrEmbedded, []byte("fork")),
@@ -372,10 +375,12 @@ func rangedFixtureWith(first string, owned bool) []byte {
 		xattr(4, types.XATTR_SYMLINK_EA_NAME, xattrEmbedded, []byte("fixture.loctable\x00")),
 		inode(5, 0, uint16(types.REG)|0644),
 		xattr(5, types.XATTR_DECMPFS_EA_NAME, xattrStream, u64s(6, uint64(len(cmpHeader)), 0, 0, 0, 0)),
-	}...))
+	}, tmp)
+	node(7, sealedLeaf, 0, leaf)
 	hash := sha256.Sum256(block(7))
 	child := append(u64s(1), hash[:]...)
-	node(6, rootHashed, 1, []rec{{key(types.ROOT_DIR_INO_NUM, kindDirRec, 8), child}})
+	// The index key is the first key of its child.
+	node(6, rootHashed, 1, []rec{{leaf[0].k[:8], child}})
 	node(8, rootLeaf, 0, []rec{
 		{u64s(3, 0), u64s(7, payloadBlock)},
 		{u64s(6, 0), u64s(uint64(len(cmpHeader)), payloadBlock+1)},
@@ -498,9 +503,6 @@ func TestReaderOwnersImage(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.Close()
-	if err := d.Load(); err != nil {
-		t.Fatal(err)
-	}
 	r, err := OpenReader(d, int64(d.GetSize()))
 	if err != nil {
 		t.Fatal(err)

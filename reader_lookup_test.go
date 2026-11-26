@@ -287,6 +287,31 @@ func TestReaderLookupReads(t *testing.T) {
 	}
 }
 
+// TestReaderStatIDReads checks that StatID seeks to an inode record instead of
+// reading every leaf of a directory that spans many.
+func TestReaderStatIDReads(t *testing.T) {
+	names := dirFixtureNames(4000)
+	for _, volume := range dirFixtureVolumes {
+		image := dirFixture{incompat: volume.incompat, names: names}.build()
+		source := &countingReaderAt{ReaderAt: bytes.NewReader(image)}
+		r, err := OpenReader(source, int64(len(image)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		opened := source.reads
+		if _, err := r.StatID(types.ROOT_DIR_INO_NUM); err != nil {
+			t.Fatal(err)
+		}
+		if reads := source.reads - opened; reads >= 10 {
+			t.Fatalf("%s: StatID read %d blocks of a directory in %d leaves", volume.name, reads, len(names)/dirFixtureFanout)
+		}
+		// The inode of the subdirectory, whose records follow the root's.
+		if _, err := r.StatID(dirFixtureSub); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // TestReaderLookupShortRecord checks that a hashed lookup still reports a
 // directory record of the directory too short to hold a hash.
 func TestReaderLookupShortRecord(t *testing.T) {
