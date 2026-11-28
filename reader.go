@@ -135,11 +135,18 @@ type Entry struct {
 // Mode is the type and permission bits, including setuid, setgid and sticky,
 // as an fs.FileMode; RawMode is the same mode_t as stored on disk, such as
 // 0o041777 for a sticky world-writable directory. UID and GID are the owner.
+//
+// Flags is the inode's BSD flags (st_flags), such as SF_RESTRICTED. Created,
+// Modified, Changed and Accessed are its four times, in nanoseconds since
+// the Unix epoch.
 type Info struct {
 	Mode    fs.FileMode
 	RawMode uint16
 	UID     uint32
 	GID     uint32
+	Flags   uint32
+
+	Created, Modified, Changed, Accessed int64
 }
 
 // EntryInfo is a directory entry together with the Info of the inode it names.
@@ -642,14 +649,24 @@ func (r *Reader) Lookup(path string) (Entry, error) {
 	return entry, nil
 }
 
-// inodeInfo decodes the owner and mode of an inode record's value, which is
-// at least 92 bytes; a nil value stands for a missing record.
+// inodeInfo decodes the times, flags, owner and mode of an inode record's
+// value, which is at least 92 bytes; a nil value stands for a missing record.
 func inodeInfo(inode []byte) (Info, error) {
 	if len(inode) < 92 {
 		return Info{}, fmt.Errorf("APFS inode record is missing or short")
 	}
 	raw := le.Uint16(inode[80:])
-	return Info{Mode: fileMode(raw), RawMode: raw, UID: le.Uint32(inode[72:]), GID: le.Uint32(inode[76:])}, nil
+	return Info{
+		Created:  int64(le.Uint64(inode[16:])),
+		Modified: int64(le.Uint64(inode[24:])),
+		Changed:  int64(le.Uint64(inode[32:])),
+		Accessed: int64(le.Uint64(inode[40:])),
+		Flags:    le.Uint32(inode[68:]),
+		UID:      le.Uint32(inode[72:]),
+		GID:      le.Uint32(inode[76:]),
+		Mode:     fileMode(raw),
+		RawMode:  raw,
+	}, nil
 }
 
 // recordsInfo returns the Info of the inode record among an object's records.

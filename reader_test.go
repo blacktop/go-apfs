@@ -349,6 +349,14 @@ func rangedFixtureWith(first string, owned bool) []byte {
 		le.PutUint32(r.v[76:], gid)
 		return r
 	}
+	// stamp gives an inode the restricted flag and four times that differ.
+	stamp := func(r rec) rec {
+		le.PutUint32(r.v[68:], uint32(types.SF_RESTRICTED))
+		for i := range 4 {
+			le.PutUint64(r.v[16+8*i:], uint64(i+1))
+		}
+		return r
+	}
 	fileMode := uint16(types.REG) | 0755
 	if owned {
 		fileMode = uint16(types.REG) | 04755
@@ -371,7 +379,7 @@ func rangedFixtureWith(first string, owned bool) []byte {
 		leaf = append(leaf,
 			dirrec("tmp", 7, uint16(types.DT_DIR)),
 			own(inode(types.ROOT_DIR_INO_NUM, 0, uint16(types.DIR)|0750), 0, 80),
-			own(inode(7, 0, uint16(types.DIR)|01777), 0, 0),
+			stamp(own(inode(7, 0, uint16(types.DIR)|01777), 0, 0)),
 		)
 	}
 	// Leaf records sort by object, then kind, keeping directory records in
@@ -438,14 +446,14 @@ func TestReaderOwners(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (Info{fs.ModeDir | 0750, uint16(types.DIR) | 0750, 0, 80}); dir != want {
+	if want := (Info{Mode: fs.ModeDir | 0750, RawMode: uint16(types.DIR) | 0750, GID: 80}); dir != want {
 		t.Fatalf("root = %+v, want %+v", dir, want)
 	}
 	want := []EntryInfo{
-		{Entry{"fixture.loctable", 3, uint16(types.DT_REG)}, Info{fs.ModeSetuid | 0755, uint16(types.REG) | 04755, 0, 80}},
-		{Entry{"link", 4, uint16(types.DT_LNK)}, Info{fs.ModeSymlink | 0755, uint16(types.LNK) | 0755, 501, 20}},
-		{Entry{"stream.cmp", 5, uint16(types.DT_REG)}, Info{0644, uint16(types.REG) | 0644, 0, 0}},
-		{Entry{"tmp", 7, uint16(types.DT_DIR)}, Info{fs.ModeDir | fs.ModeSticky | 0777, uint16(types.DIR) | 01777, 0, 0}},
+		{Entry{"fixture.loctable", 3, uint16(types.DT_REG)}, Info{Mode: fs.ModeSetuid | 0755, RawMode: uint16(types.REG) | 04755, GID: 80}},
+		{Entry{"link", 4, uint16(types.DT_LNK)}, Info{Mode: fs.ModeSymlink | 0755, RawMode: uint16(types.LNK) | 0755, UID: 501, GID: 20}},
+		{Entry{"stream.cmp", 5, uint16(types.DT_REG)}, Info{Mode: 0644, RawMode: uint16(types.REG) | 0644}},
+		{Entry{"tmp", 7, uint16(types.DT_DIR)}, Info{Mode: fs.ModeDir | fs.ModeSticky | 0777, RawMode: uint16(types.DIR) | 01777, Flags: uint32(types.SF_RESTRICTED), Created: 1, Modified: 2, Changed: 3, Accessed: 4}},
 	}
 	if !slices.Equal(children, want) {
 		t.Fatalf("children = %+v, want %+v", children, want)
@@ -490,7 +498,7 @@ func TestReaderOwners(t *testing.T) {
 	if _, _, err := r.ReadDirInfoID(types.ROOT_DIR_INO_NUM); !errContains(err, "no inode record") {
 		t.Fatalf("error = %v, want a missing inode record", err)
 	}
-	if info, err := r.StatID(4); err != nil || info != (Info{fs.ModeSymlink | 0755, uint16(types.LNK) | 0755, 0, 0}) {
+	if info, err := r.StatID(4); err != nil || info != (Info{Mode: fs.ModeSymlink | 0755, RawMode: uint16(types.LNK) | 0755}) {
 		t.Fatal(info, err)
 	}
 	if _, err := inodeInfo(make([]byte, 91)); err == nil {
@@ -498,7 +506,7 @@ func TestReaderOwners(t *testing.T) {
 	}
 }
 
-// TestReaderOwnersImage reads the mode and owner out of a real container,
+// TestReaderOwnersImage reads the mode, owner and times out of a real container,
 // testdata/test.dmg, made by a user with uid 501 and gid 20. It holds a root
 // directory and one file, with no setuid, setgid or sticky bit anywhere.
 func TestReaderOwnersImage(t *testing.T) {
@@ -507,11 +515,24 @@ func TestReaderOwnersImage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (Info{fs.ModeDir | 0755, uint16(types.DIR) | 0755, 501, 20}); dir != want {
+	// The image's own times are whenever it was made: there, and then set aside.
+	timeless := func(i Info) Info {
+		if i.Created <= 0 || i.Modified < i.Created || i.Changed < i.Created || i.Accessed < i.Created {
+			t.Fatalf("times of %+v", i)
+		}
+		i.Created, i.Modified, i.Changed, i.Accessed = 0, 0, 0, 0
+		return i
+	}
+	dir = timeless(dir)
+	if want := (Info{Mode: fs.ModeDir | 0755, RawMode: uint16(types.DIR) | 0755, UID: 501, GID: 20}); dir != want {
 		t.Fatalf("root = %+v, want %+v", dir, want)
 	}
-	want := EntryInfo{Entry{"README.md", 16, uint16(types.DT_REG)}, Info{0644, uint16(types.REG) | 0644, 501, 20}}
-	if len(children) != 1 || children[0] != want {
+	if len(children) != 1 {
+		t.Fatalf("children = %+v, want one", children)
+	}
+	children[0].Info = timeless(children[0].Info)
+	want := EntryInfo{Entry{"README.md", 16, uint16(types.DT_REG)}, Info{Mode: 0644, RawMode: uint16(types.REG) | 0644, UID: 501, GID: 20}}
+	if children[0] != want {
 		t.Fatalf("children = %+v, want %+v", children, want)
 	}
 	if file, err := r.OpenFileID(want.ID); err != nil || file.Mode != 0644 || file.UID != 501 || file.GID != 20 {
