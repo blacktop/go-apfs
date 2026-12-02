@@ -255,7 +255,7 @@ func (h *DecmpfsDiskHeader) DecompressFile(r io.ReaderAt, decomp *bufio.Writer, 
 			}
 		} else {
 			dec := make([]byte, h.UncompressedSize)
-			if n := lzfse.DecodeLZVNBuffer(buff, dec); n == 0 {
+			if n := lzfse.DecodeLZVNBuffer(h.AttrBytes, dec); n == 0 {
 				return fmt.Errorf("failed to decode CMP_ATTR_LZVN compressed data")
 			}
 			if _, err := decomp.Write(dec); err != nil {
