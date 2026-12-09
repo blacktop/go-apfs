@@ -599,6 +599,8 @@ func (b *Partition) decompressChunk(chunk udifBlockChunk) ([]byte, error) {
 		in = make([]byte, chunk.CompressedLength)
 	}
 	var out bytes.Buffer
+	// Room for the +1 overflow probe read, so ReadFrom never doubles the buffer.
+	out.Grow(int(chunk.DiskLength) + bytes.MinRead)
 	if _, err := chunk.DecompressChunk(b.sr, in, &out); err != nil {
 		return nil, err
 	}
