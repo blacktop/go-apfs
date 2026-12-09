@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"io/fs"
 	"slices"
@@ -87,6 +88,8 @@ type Reader struct {
 	root        uint64
 	extentRoot  uint64
 	sealed      bool // the volume sets APFS_INCOMPAT_SEALED_VOLUME
+	hashedNames bool // directory keys hold a name hash: the volume is case- or normalization-insensitive
+	foldNames   bool // name hashes are case-folded: the volume is case-insensitive
 	cache       *lru.Cache[uint64, *readerBlock]
 }
 
@@ -211,7 +214,10 @@ func OpenReader(source io.ReaderAt, size int64) (*Reader, error) {
 	r.transaction = le.Uint64(omap[16:])
 	r.rootOID = le.Uint64(volume[136:])
 	r.extentRoot = le.Uint64(volume[1032:])
-	r.sealed = le.Uint64(volume[56:])&uint64(types.APFS_INCOMPAT_SEALED_VOLUME) != 0
+	incompat := le.Uint64(volume[56:])
+	r.sealed = incompat&uint64(types.APFS_INCOMPAT_SEALED_VOLUME) != 0
+	r.foldNames = incompat&uint64(types.APFS_INCOMPAT_CASE_INSENSITIVE) != 0
+	r.hashedNames = r.foldNames || incompat&uint64(types.APFS_INCOMPAT_NORMALIZATION_INSENSITIVE) != 0
 	r.root, err = r.mapping(r.omap, r.rootOID, r.transaction)
 	if err != nil {
 		return nil, err
@@ -386,14 +392,21 @@ func (r *Reader) records(object uint64, physical bool) ([]record, error) {
 	if physical {
 		root = r.extentRoot
 	}
-	return r.collect(nil, root, object, physical, map[uint64]bool{}, 0, nil)
+	return r.collect(nil, root, objectMatch(object, physical), physical, map[uint64]bool{}, 0, nil)
 }
 
-// collect appends the records for object under the node at address to result.
-// It is the one descent for both the file-system tree and the file-extent
-// tree; physical selects the extent tree's key layout and direct child
-// addresses. An object with no records yields none, without an error.
-func (r *Reader) collect(result []record, address, object uint64, physical bool, visited map[uint64]bool, depth int, hash []byte) ([]record, error) {
+// objectMatch orders a key against the records of object for collect.
+func objectMatch(object uint64, physical bool) func(record) int {
+	return func(rec record) int { return cmp.Compare(rec.treeID(physical), object) }
+}
+
+// collect appends the records under the node at address for which match
+// returns 0 to result. match orders a key against the wanted range: negative
+// if the key sorts before it, positive if after. It is the one descent for
+// both the file-system tree and the file-extent tree; physical selects the
+// extent tree's direct child addresses. A range with no records yields none,
+// without an error.
+func (r *Reader) collect(result []record, address uint64, match func(record) int, physical bool, visited map[uint64]bool, depth int, hash []byte) ([]record, error) {
 	if depth >= readerMaxDepth || len(visited) >= readerMaxNodes || visited[address] {
 		return nil, fmt.Errorf("APFS tree cycle or traversal limit")
 	}
@@ -408,22 +421,28 @@ func (r *Reader) collect(result []record, address, object uint64, physical bool,
 	}
 	if node.level == 0 {
 		for _, rec := range node.records {
-			if rec.treeID(physical) == object {
+			if match(rec) == 0 {
 				result = append(result, rec)
 			}
 		}
 		if len(result) > readerMaxRecords {
-			return nil, fmt.Errorf("APFS object %#x exceeds the record limit", object)
+			return nil, fmt.Errorf("APFS tree range exceeds the record limit")
 		}
 		return result, nil
 	}
+	// An index record's key is the first key of its child, so child i may
+	// hold the range unless its key sorts after the range or the next key
+	// sorts before it.
+	order := match(node.records[0])
 	for i, rec := range node.records {
-		lower := rec.treeID(physical)
-		upper := ^uint64(0)
-		if i+1 < len(node.records) {
-			upper = node.records[i+1].treeID(physical)
+		if order > 0 {
+			break
 		}
-		if object < lower || object > upper {
+		next := 1 // past the range, as if a key followed the last
+		if i+1 < len(node.records) {
+			next = match(node.records[i+1])
+		}
+		if order = next; next < 0 {
 			continue
 		}
 		if len(rec.value) < 8 {
@@ -444,7 +463,7 @@ func (r *Reader) collect(result []record, address, object uint64, physical bool,
 				return nil, err
 			}
 		}
-		result, err = r.collect(result, child, object, physical, visited, depth+1, childHash)
+		result, err = r.collect(result, child, match, physical, visited, depth+1, childHash)
 		if err != nil {
 			return nil, err
 		}
@@ -459,6 +478,11 @@ func (r *Reader) scanDir(id uint64, visit func(name []byte, id uint64, kind uint
 	if err != nil {
 		return err
 	}
+	return scanDirRecords(records, visit)
+}
+
+// scanDirRecords is scanDir over the records already read for a directory.
+func scanDirRecords(records []record, visit func(name []byte, id uint64, kind uint16)) error {
 	for _, rec := range records {
 		if rec.kind() != kindDirRec {
 			continue
@@ -479,6 +503,56 @@ func (r *Reader) scanDir(id uint64, visit func(name []byte, id uint64, kind uint
 	return nil
 }
 
+// dirNameHash returns the hash that a hashed directory key (j_drec_hashed_key_t)
+// stores for name, in place in its name_len_and_hash field: the low 22 bits of
+// the CRC-32C, seeded with all ones and not complemented at the end, of the
+// name's normalized and, on a case-insensitive volume, case-folded UTF-32LE
+// code points. It reports false for a name that is not ASCII, since only ASCII
+// normalizes and folds without Unicode tables, and for one longer than an
+// APFS name can be.
+func dirNameHash(name string, fold bool) (uint32, bool) {
+	var units [4 * 255]byte
+	if len(name) > len(units)/4 {
+		return 0, false
+	}
+	for i := range len(name) {
+		c := name[i]
+		if c >= 0x80 {
+			return 0, false
+		}
+		if fold && 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		units[4*i] = c
+	}
+	crc := crc32.Checksum(units[:4*len(name)], castagnoli)
+	return ^crc << types.J_DREC_HASH_SHIFT & types.J_DREC_HASH_MASK, true
+}
+
+var castagnoli = crc32.MakeTable(crc32.Castagnoli)
+
+// dirRecords returns the directory records of dir that can be named name. On a
+// volume with hashed directory keys, those are the records whose hash matches,
+// and the rest of the directory is left unread; otherwise, or when name cannot
+// be hashed, they are all of the directory's records.
+func (r *Reader) dirRecords(dir uint64, name string) ([]record, error) {
+	hash, hashed := dirNameHash(name, r.foldNames)
+	hashed = hashed && r.hashedNames
+	// File-system keys sort by object, then kind, then for a hashed
+	// directory record by hash and name. A record of dir too short to hold a
+	// hash matches, so that scanDirRecords reports it.
+	match := func(rec record) int {
+		if c := cmp.Compare(rec.object(), dir); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(rec.kind(), kindDirRec); c != 0 || !hashed || len(rec.key) < 12 {
+			return c
+		}
+		return cmp.Compare(le.Uint32(rec.key[8:])&types.J_DREC_HASH_MASK, hash)
+	}
+	return r.collect(nil, r.root, match, false, map[uint64]bool{}, 0, nil)
+}
+
 // ReadDirID returns the entries of the directory with inode number id, sorted
 // by name. The root directory is types.ROOT_DIR_INO_NUM. An id with no directory
 // records, including one that does not exist, yields no entries and no error.
@@ -497,15 +571,22 @@ func (r *Reader) ReadDirID(id uint64) ([]Entry, error) {
 // Lookup resolves a slash-separated path from the root directory to its entry.
 // Names are matched exactly, and symbolic links are not followed; use Readlink
 // to resolve one.
+//
+// On a volume with hashed directory keys, an ASCII name is found by its key
+// alone, without reading the rest of its directory; any other name, or any
+// name on another volume, by reading the directory's records.
 func (r *Reader) Lookup(path string) (Entry, error) {
 	entry := Entry{Name: "/", ID: types.ROOT_DIR_INO_NUM, Type: uint16(types.DT_DIR)}
 	for _, name := range strings.FieldsFunc(path, func(c rune) bool { return c == '/' }) {
 		var child *Entry
-		err := r.scanDir(entry.ID, func(n []byte, id uint64, kind uint16) {
-			if child == nil && string(n) == name {
-				child = &Entry{name, id, kind}
-			}
-		})
+		records, err := r.dirRecords(entry.ID, name)
+		if err == nil {
+			err = scanDirRecords(records, func(n []byte, id uint64, kind uint16) {
+				if child == nil && string(n) == name {
+					child = &Entry{name, id, kind}
+				}
+			})
+		}
 		if err != nil {
 			return entry, err
 		}
