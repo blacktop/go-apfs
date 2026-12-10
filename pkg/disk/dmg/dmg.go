@@ -456,6 +456,77 @@ func (b *Partition) Read(p []byte) (n int, err error) {
 	return n, err
 }
 
+func checkDecodedLength(got, expected uint64) error {
+	if got > expected {
+		return fmt.Errorf("chunk output exceeds declared length %d", expected)
+	}
+	if got < expected {
+		return fmt.Errorf("chunk output length %d, expected %d: %w", got, expected, io.ErrUnexpectedEOF)
+	}
+	return nil
+}
+
+func (chunk udifBlockChunk) decodeBlock(in []byte) ([]byte, error) {
+	if len(in) == 0 && chunk.DiskLength > 0 {
+		return nil, fmt.Errorf("chunk output length 0, expected %d: %w", chunk.DiskLength, io.ErrUnexpectedEOF)
+	}
+	decoded := make([]byte, int(chunk.DiskLength)+1)
+	var n int
+	var err error
+	if chunk.Type == COMPRESS_ADC {
+		n, err = adc.DecompressADCInto(in, decoded)
+	} else {
+		n = lzfse.DecodeBufferInto(in, decoded)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return decoded[:n], nil
+}
+
+func (chunk udifBlockChunk) newStreamReader(in []byte) (io.Reader, io.Closer, error) {
+	switch chunk.Type {
+	case COMPRESS_ZLIB:
+		zr, err := zlib.NewReader(bytes.NewReader(in))
+		if err != nil {
+			return nil, nil, err
+		}
+		return zr, zr, nil
+	case COMPRESSS_BZ2:
+		return bzip2.NewReader(bytes.NewReader(in)), nil, nil
+	case COMPRESSS_LZMA:
+		r, err := newLZMAReader(in)
+		if err != nil {
+			return nil, nil, err
+		}
+		return r, nil, nil
+	default:
+		return nil, nil, fmt.Errorf("chunk has unsupported compression type: %#x", chunk.Type)
+	}
+}
+
+func readExactChunk(r io.Reader, expected uint64) ([]byte, error) {
+	out := make([]byte, expected)
+	if expected > 0 {
+		n, err := io.ReadFull(r, out)
+		if err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return nil, fmt.Errorf("chunk output length %d, expected %d: %w", n, expected, io.ErrUnexpectedEOF)
+			}
+			return nil, err
+		}
+	}
+	// Probe for one byte beyond expected to detect overflow and surface
+	// trailing stream errors (e.g. zlib/xz end-of-stream checksum checks).
+	var extra [1]byte
+	if n, err := io.ReadFull(r, extra[:]); n > 0 {
+		return nil, fmt.Errorf("chunk output exceeds declared length %d", expected)
+	} else if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	return out, nil
+}
+
 // DecompressChunk writes at most the declared output length plus one detection byte.
 func (chunk *udifBlockChunk) DecompressChunk(r *io.SectionReader, in []byte, out *bytes.Buffer) (int, error) {
 	if chunk.Type == COMMENT || chunk.Type == LAST_BLOCK {
@@ -468,6 +539,7 @@ func (chunk *udifBlockChunk) DecompressChunk(r *io.SectionReader, in []byte, out
 		return 0, fmt.Errorf("chunk output length %d out of range", chunk.DiskLength)
 	}
 	if chunk.Type == ZERO_FILL || chunk.Type == IGNORED {
+		out.Grow(int(chunk.DiskLength))
 		return 0, writeZeros(out, chunk.DiskLength)
 	}
 	if chunk.Type == UNCOMPRESSED && chunk.CompressedLength != chunk.DiskLength {
@@ -477,55 +549,43 @@ func (chunk *udifBlockChunk) DecompressChunk(r *io.SectionReader, in []byte, out
 		return 0, fmt.Errorf("compressed input buffer is too small")
 	}
 	in = in[:chunk.CompressedLength]
-	if _, err := r.ReadAt(in, int64(chunk.CompressedOffset)); err != nil {
+	if n, err := r.ReadAt(in, int64(chunk.CompressedOffset)); err != nil && !(errors.Is(err, io.EOF) && n == len(in)) {
 		return 0, err
 	}
-	var reader io.Reader
 	switch chunk.Type {
 	case UNCOMPRESSED:
-		reader = bytes.NewReader(in)
+		_, _ = out.Write(in)
+		return int(chunk.CompressedLength), nil
 	case COMPRESS_ADC, COMPRESSS_LZFSE:
-		decoded := make([]byte, int(chunk.DiskLength)+1)
-		var n int
-		var err error
-		if chunk.Type == COMPRESS_ADC {
-			n, err = adc.DecompressADCInto(in, decoded)
-		} else {
-			n = lzfse.DecodeBufferInto(in, decoded)
-		}
+		decoded, err := chunk.decodeBlock(in)
 		if err != nil {
 			return 0, err
 		}
-		reader = bytes.NewReader(decoded[:n])
-	case COMPRESS_ZLIB:
-		zr, err := zlib.NewReader(bytes.NewReader(in))
-		if err != nil {
+		_, _ = out.Write(decoded)
+		if err := checkDecodedLength(uint64(len(decoded)), chunk.DiskLength); err != nil {
 			return 0, err
 		}
-		defer zr.Close()
-		reader = zr
-	case COMPRESSS_BZ2:
-		reader = bzip2.NewReader(bytes.NewReader(in))
-	case COMPRESSS_LZMA:
-		var err error
-		reader, err = newLZMAReader(in)
-		if err != nil {
-			return 0, err
-		}
+		return int(chunk.CompressedLength), nil
 	default:
-		return 0, fmt.Errorf("chunk has unsupported compression type: %#x", chunk.Type)
+		reader, closer, err := chunk.newStreamReader(in)
+		if err != nil {
+			return 0, err
+		}
+		if closer != nil {
+			defer closer.Close()
+		}
+		// Room for the +1 overflow detection byte and ReadFrom's MinRead probe,
+		// so ReadFrom never doubles the buffer (even on an overflowing chunk).
+		out.Grow(int(chunk.DiskLength) + 1 + bytes.MinRead)
+		n, err := io.Copy(out, io.LimitReader(reader, int64(chunk.DiskLength)+1))
+		if err != nil {
+			return 0, err
+		}
+		if err := checkDecodedLength(uint64(n), chunk.DiskLength); err != nil {
+			return 0, err
+		}
+		return int(chunk.CompressedLength), nil
 	}
-	n, err := io.Copy(out, io.LimitReader(reader, int64(chunk.DiskLength)+1))
-	if err != nil {
-		return 0, err
-	}
-	if uint64(n) > chunk.DiskLength {
-		return 0, fmt.Errorf("chunk output exceeds declared length %d", chunk.DiskLength)
-	}
-	if uint64(n) < chunk.DiskLength {
-		return 0, fmt.Errorf("chunk output length %d, expected %d: %w", n, chunk.DiskLength, io.ErrUnexpectedEOF)
-	}
-	return int(chunk.CompressedLength), nil
 }
 
 func writeZeros(w io.Writer, length uint64) error {
@@ -594,17 +654,35 @@ func (b *Partition) decompressChunk(chunk udifBlockChunk) ([]byte, error) {
 	if chunk.DiskLength > maxDecodedChunkSize {
 		return nil, fmt.Errorf("chunk output length %d out of range", chunk.DiskLength)
 	}
-	var in []byte
-	if chunk.Type != ZERO_FILL && chunk.Type != IGNORED {
-		in = make([]byte, chunk.CompressedLength)
+	if chunk.Type == ZERO_FILL || chunk.Type == IGNORED {
+		return make([]byte, chunk.DiskLength), nil
 	}
-	var out bytes.Buffer
-	// Room for the +1 overflow probe read, so ReadFrom never doubles the buffer.
-	out.Grow(int(chunk.DiskLength) + bytes.MinRead)
-	if _, err := chunk.DecompressChunk(b.sr, in, &out); err != nil {
+	in := make([]byte, chunk.CompressedLength)
+	if n, err := b.sr.ReadAt(in, int64(chunk.CompressedOffset)); err != nil && !(errors.Is(err, io.EOF) && n == len(in)) {
 		return nil, err
 	}
-	return out.Bytes(), nil
+	switch chunk.Type {
+	case UNCOMPRESSED:
+		return in, nil
+	case COMPRESS_ADC, COMPRESSS_LZFSE:
+		decoded, err := chunk.decodeBlock(in)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkDecodedLength(uint64(len(decoded)), chunk.DiskLength); err != nil {
+			return nil, err
+		}
+		return decoded[:chunk.DiskLength:chunk.DiskLength], nil
+	default:
+		reader, closer, err := chunk.newStreamReader(in)
+		if err != nil {
+			return nil, err
+		}
+		if closer != nil {
+			defer closer.Close()
+		}
+		return readExactChunk(reader, chunk.DiskLength)
+	}
 }
 
 // Open opens the named file using os.Open and prepares it for use as a dmg.

@@ -604,3 +604,231 @@ func TestRawChunkWriteDetectsTruncatedSource(t *testing.T) {
 		t.Fatalf("truncated write: %v, wrote %d bytes", err, out.Len())
 	}
 }
+
+func TestDecompressChunkExactSizingAndCodecs(t *testing.T) {
+	bzip2Plain := []byte("hello bounded bzip2")
+	bzip2Encoded, err := base64.StdEncoding.DecodeString("QlpoOTFBWSZTWV2KRWIAAASZgEAAEAAWZcIQIAAiAANCAaAMfWKde6EcE4BfF3JFOFCQXYpFYg==")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, codec := range []struct {
+		name string
+		typ  udifBlockChunkType
+	}{
+		{"raw", UNCOMPRESSED},
+		{"zero", ZERO_FILL},
+		{"ignored", IGNORED},
+		{"zlib", COMPRESS_ZLIB},
+		{"xz", COMPRESSS_LZMA},
+		{"lzma", COMPRESSS_LZMA},
+		{"lzfse", COMPRESSS_LZFSE},
+		{"adc", COMPRESS_ADC},
+		{"bzip2", COMPRESSS_BZ2},
+	} {
+		t.Run(codec.name, func(t *testing.T) {
+			plain := bytes.Repeat([]byte("exact-chunk-64k!"), 4096) // 64 KiB power-of-two
+			var encoded []byte
+			switch codec.name {
+			case "raw":
+				encoded = plain
+			case "zero", "ignored":
+				plain = make([]byte, 64<<10)
+			case "bzip2":
+				plain = bzip2Plain
+				encoded = bzip2Encoded
+			default:
+				encoded = compressTestData(t, codec.name, plain)
+			}
+			part := Partition{
+				udifBlockData: udifBlockData{SectorCount: uint64(len(plain))/sectorSize + 2},
+				sr:            io.NewSectionReader(bytes.NewReader(encoded), 0, int64(len(encoded))),
+			}
+			chunk := udifBlockChunk{Type: codec.typ, DiskLength: uint64(len(plain)), CompressedLength: uint64(len(encoded))}
+			got, err := part.decompressChunk(chunk)
+			if err != nil {
+				t.Fatalf("exact: %v", err)
+			}
+			if !bytes.Equal(got, plain) {
+				t.Fatalf("exact: decoded bytes differ")
+			}
+			if len(got) != len(plain) || cap(got) != len(plain) {
+				t.Fatalf("exact: len=%d cap=%d want %d", len(got), cap(got), len(plain))
+			}
+
+			if codec.typ == UNCOMPRESSED || codec.typ == ZERO_FILL || codec.typ == IGNORED {
+				return
+			}
+			shortChunk := chunk
+			shortChunk.DiskLength++
+			if _, err := part.decompressChunk(shortChunk); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("short: err=%v want io.ErrUnexpectedEOF", err)
+			}
+			excessChunk := chunk
+			excessChunk.DiskLength = uint64(len(plain) / 2)
+			if _, err := part.decompressChunk(excessChunk); err == nil {
+				t.Fatal("excess: expected error")
+			}
+		})
+	}
+
+	t.Run("zlib_corrupt_trailer", func(t *testing.T) {
+		plain := bytes.Repeat([]byte("checksum"), 128)
+		encoded := compressTestData(t, "zlib", plain)
+		encoded[len(encoded)-1] ^= 0xff
+		part := Partition{
+			udifBlockData: udifBlockData{SectorCount: 4},
+			sr:            io.NewSectionReader(bytes.NewReader(encoded), 0, int64(len(encoded))),
+		}
+		chunk := udifBlockChunk{Type: COMPRESS_ZLIB, DiskLength: uint64(len(plain)), CompressedLength: uint64(len(encoded))}
+		if _, err := part.decompressChunk(chunk); !errors.Is(err, zlib.ErrChecksum) {
+			t.Fatalf("corrupt trailer: err=%v want zlib.ErrChecksum", err)
+		}
+	})
+
+	t.Run("zero_length_chunks", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			typ     udifBlockChunkType
+			encoded []byte
+		}{
+			{"raw", UNCOMPRESSED, nil},
+			{"zero", ZERO_FILL, nil},
+			{"zlib", COMPRESS_ZLIB, compressTestData(t, "zlib", nil)},
+			{"adc", COMPRESS_ADC, nil},
+			{"lzfse", COMPRESSS_LZFSE, compressTestData(t, "lzfse", nil)},
+		} {
+			part := Partition{
+				udifBlockData: udifBlockData{SectorCount: 1},
+				sr:            io.NewSectionReader(bytes.NewReader(tc.encoded), 0, int64(len(tc.encoded))),
+			}
+			chunk := udifBlockChunk{Type: tc.typ, DiskLength: 0, CompressedLength: uint64(len(tc.encoded))}
+			got, err := part.decompressChunk(chunk)
+			if err != nil || len(got) != 0 {
+				t.Fatalf("%s: len=%d err=%v", tc.name, len(got), err)
+			}
+		}
+	})
+}
+
+func TestDecompressChunkSingleOutputAlloc(t *testing.T) {
+	const size = 2 << 20 // 2 MiB: a second copy or buffer doubling exceeds 3 MiB
+	plain := bytes.Repeat([]byte("single-alloc-dmg"), size/16)
+	for _, tc := range []struct {
+		name    string
+		typ     udifBlockChunkType
+		encoded []byte
+	}{
+		{"raw", UNCOMPRESSED, plain},
+		{"lzfse", COMPRESSS_LZFSE, compressTestData(t, "lzfse", plain)},
+		{"zlib", COMPRESS_ZLIB, compressTestData(t, "zlib", plain)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			part := Partition{
+				udifBlockData: udifBlockData{SectorCount: size / sectorSize},
+				sr:            io.NewSectionReader(bytes.NewReader(tc.encoded), 0, int64(len(tc.encoded))),
+			}
+			chunk := udifBlockChunk{Type: tc.typ, DiskLength: size, CompressedLength: uint64(len(tc.encoded))}
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			got, err := part.decompressChunk(chunk)
+			runtime.ReadMemStats(&after)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != size || cap(got) != size {
+				t.Fatalf("len=%d cap=%d want %d", len(got), cap(got), size)
+			}
+			if allocated := after.TotalAlloc - before.TotalAlloc; allocated >= 3<<20 {
+				t.Fatalf("allocated %d bytes for a %d-byte chunk (expected single output buffer)", allocated, size)
+			}
+		})
+	}
+}
+
+func TestDecompressChunkRejectsBadHeadersWithoutLargeAlloc(t *testing.T) {
+	garbage := bytes.Repeat([]byte{0xff}, 16)
+	for _, tc := range []struct {
+		name string
+		typ  udifBlockChunkType
+		data []byte
+		sr   *io.SectionReader
+	}{
+		{"corrupt_zlib", COMPRESS_ZLIB, garbage, io.NewSectionReader(bytes.NewReader(garbage), 0, int64(len(garbage)))},
+		{"corrupt_lzma", COMPRESSS_LZMA, garbage, io.NewSectionReader(bytes.NewReader(garbage), 0, int64(len(garbage)))},
+		{"unsupported_codec", udifBlockChunkType(0x80000099), garbage, io.NewSectionReader(bytes.NewReader(garbage), 0, int64(len(garbage)))},
+		{"empty_adc", COMPRESS_ADC, nil, io.NewSectionReader(bytes.NewReader(nil), 0, 0)},
+		{"empty_lzfse", COMPRESSS_LZFSE, nil, io.NewSectionReader(bytes.NewReader(nil), 0, 0)},
+		{"truncated_source", COMPRESS_ZLIB, garbage, io.NewSectionReader(bytes.NewReader(garbage[:4]), 0, int64(len(garbage)))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			part := Partition{
+				udifBlockData: udifBlockData{SectorCount: maxDecodedChunkSize / sectorSize},
+				sr:            tc.sr,
+			}
+			chunk := udifBlockChunk{
+				Type:             tc.typ,
+				DiskLength:       maxDecodedChunkSize,
+				CompressedLength: uint64(len(tc.data)),
+			}
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			_, err := part.decompressChunk(chunk)
+			runtime.ReadMemStats(&after)
+			if err == nil {
+				t.Fatal("expected error for malformed chunk")
+			}
+			if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 1<<20 {
+				t.Fatalf("decompressChunk allocated %d bytes before failing", allocated)
+			}
+
+			var out bytes.Buffer
+			runtime.ReadMemStats(&before)
+			_, err = chunk.DecompressChunk(tc.sr, make([]byte, len(tc.data)), &out)
+			runtime.ReadMemStats(&after)
+			if err == nil {
+				t.Fatal("expected DecompressChunk error for malformed chunk")
+			}
+			if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 1<<20 {
+				t.Fatalf("DecompressChunk allocated %d bytes before failing", allocated)
+			}
+		})
+	}
+}
+
+func TestDecompressChunkBufferBoundaryNoDoubling(t *testing.T) {
+	t.Run("power_of_two_exact", func(t *testing.T) {
+		const size = 64 << 10
+		plain := bytes.Repeat([]byte("boundary"), size/8)
+		encoded := compressTestData(t, "zlib", plain)
+		chunk := udifBlockChunk{Type: COMPRESS_ZLIB, DiskLength: size, CompressedLength: uint64(len(encoded))}
+		var out bytes.Buffer
+		if _, err := chunk.DecompressChunk(io.NewSectionReader(bytes.NewReader(encoded), 0, int64(len(encoded))), make([]byte, len(encoded)), &out); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(out.Bytes(), plain) {
+			t.Fatal("decoded bytes differ")
+		}
+		if out.Cap() >= 2*size {
+			t.Fatalf("buffer doubled: cap=%d for %d-byte chunk", out.Cap(), size)
+		}
+	})
+
+	t.Run("exact_page_boundary_overflow", func(t *testing.T) {
+		// 65024 + bytes.MinRead (512) == 65536 (exact 64 KiB page boundary).
+		// Without +1 headroom in Grow, reading the overflow byte would double out to 128 KiB.
+		const declared = 65536 - bytes.MinRead
+		encoded := compressTestData(t, "zlib", bytes.Repeat([]byte{'x'}, declared+1024))
+		chunk := udifBlockChunk{Type: COMPRESS_ZLIB, DiskLength: declared, CompressedLength: uint64(len(encoded))}
+		var out bytes.Buffer
+		_, err := chunk.DecompressChunk(io.NewSectionReader(bytes.NewReader(encoded), 0, int64(len(encoded))), make([]byte, len(encoded)), &out)
+		if err == nil || !strings.Contains(err.Error(), "exceeds declared") {
+			t.Fatalf("expected overflow error, got %v", err)
+		}
+		if out.Len() != declared+1 {
+			t.Fatalf("len=%d want %d", out.Len(), declared+1)
+		}
+		if out.Cap() >= 2*65536 {
+			t.Fatalf("buffer doubled on boundary overflow: cap=%d", out.Cap())
+		}
+	})
+}
