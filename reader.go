@@ -131,13 +131,30 @@ type Entry struct {
 	Type uint16
 }
 
+// Info is the ownership and mode of an inode, as its inode record holds them.
+// Mode is the type and permission bits, including setuid, setgid and sticky,
+// as an fs.FileMode; RawMode is the same mode_t as stored on disk, such as
+// 0o041777 for a sticky world-writable directory. UID and GID are the owner.
+type Info struct {
+	Mode    fs.FileMode
+	RawMode uint16
+	UID     uint32
+	GID     uint32
+}
+
+// EntryInfo is a directory entry together with the Info of the inode it names.
+type EntryInfo struct {
+	Entry
+	Info
+}
+
 // File reads the logical contents of a file, decompressing as needed. Size is
-// its length in bytes; reads that reach it return io.EOF. Mode is the inode's
-// type and permission bits, set on files returned by OpenFileID.
+// its length in bytes; reads that reach it return io.EOF. Its Info, the
+// inode's mode and owner, is set on files returned by OpenFileID.
 type File struct {
 	io.ReaderAt
 	Size int64
-	Mode fs.FileMode
+	Info
 }
 
 // OpenReader opens the container held in the first size bytes of source, using
@@ -400,6 +417,12 @@ func objectMatch(object uint64, physical bool) func(record) int {
 	return func(rec record) int { return cmp.Compare(rec.treeID(physical), object) }
 }
 
+// kindOrder orders a file-system key against the records of object of one
+// kind, since file-system keys sort by object and then kind.
+func kindOrder(rec record, object, kind uint64) int {
+	return cmp.Or(cmp.Compare(rec.object(), object), cmp.Compare(rec.kind(), kind))
+}
+
 // collect appends the records under the node at address for which match
 // returns 0 to result. match orders a key against the wanted range: negative
 // if the key sorts before it, positive if after. It is the one descent for
@@ -471,17 +494,9 @@ func (r *Reader) collect(result []record, address uint64, match func(record) int
 	return result, nil
 }
 
-// scanDir validates every entry of a directory and passes each to visit in
-// on-disk order. The name aliases a cached block and is only valid in visit.
-func (r *Reader) scanDir(id uint64, visit func(name []byte, id uint64, kind uint16)) error {
-	records, err := r.records(id, false)
-	if err != nil {
-		return err
-	}
-	return scanDirRecords(records, visit)
-}
-
-// scanDirRecords is scanDir over the records already read for a directory.
+// scanDirRecords validates every entry among a directory's records and passes
+// each to visit in on-disk order. The name aliases a cached block and is only
+// valid in visit.
 func scanDirRecords(records []record, visit func(name []byte, id uint64, kind uint16)) error {
 	for _, rec := range records {
 		if rec.kind() != kindDirRec {
@@ -538,14 +553,10 @@ var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 func (r *Reader) dirRecords(dir uint64, name string) ([]record, error) {
 	hash, hashed := dirNameHash(name, r.foldNames)
 	hashed = hashed && r.hashedNames
-	// File-system keys sort by object, then kind, then for a hashed
-	// directory record by hash and name. A record of dir too short to hold a
-	// hash matches, so that scanDirRecords reports it.
+	// A hashed directory record sorts next by hash and name. A record of dir
+	// too short to hold a hash matches, so that scanDirRecords reports it.
 	match := func(rec record) int {
-		if c := cmp.Compare(rec.object(), dir); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(rec.kind(), kindDirRec); c != 0 || !hashed || len(rec.key) < 12 {
+		if c := kindOrder(rec, dir, kindDirRec); c != 0 || !hashed || len(rec.key) < 12 {
 			return c
 		}
 		return cmp.Compare(le.Uint32(rec.key[8:])&types.J_DREC_HASH_MASK, hash)
@@ -557,8 +568,17 @@ func (r *Reader) dirRecords(dir uint64, name string) ([]record, error) {
 // by name. The root directory is types.ROOT_DIR_INO_NUM. An id with no directory
 // records, including one that does not exist, yields no entries and no error.
 func (r *Reader) ReadDirID(id uint64) ([]Entry, error) {
+	records, err := r.records(id, false)
+	if err != nil {
+		return nil, err
+	}
+	return sortedEntries(records)
+}
+
+// sortedEntries returns the entries among a directory's records, sorted by name.
+func sortedEntries(records []record) ([]Entry, error) {
 	var entries []Entry
-	err := r.scanDir(id, func(name []byte, id uint64, kind uint16) {
+	err := scanDirRecords(records, func(name []byte, id uint64, kind uint16) {
 		entries = append(entries, Entry{string(name), id, kind})
 	})
 	if err != nil {
@@ -596,6 +616,82 @@ func (r *Reader) Lookup(path string) (Entry, error) {
 		entry = *child
 	}
 	return entry, nil
+}
+
+// inodeInfo decodes the owner and mode of an inode record's value, which is
+// at least 92 bytes; a nil value stands for a missing record.
+func inodeInfo(inode []byte) (Info, error) {
+	if len(inode) < 92 {
+		return Info{}, fmt.Errorf("APFS inode record is missing or short")
+	}
+	raw := le.Uint16(inode[80:])
+	return Info{Mode: fileMode(raw), RawMode: raw, UID: le.Uint32(inode[72:]), GID: le.Uint32(inode[76:])}, nil
+}
+
+// recordsInfo returns the Info of the inode record among an object's records.
+func recordsInfo(id uint64, records []record) (Info, error) {
+	for _, rec := range records {
+		if rec.kind() == kindInode {
+			return inodeInfo(rec.value)
+		}
+	}
+	return Info{}, fmt.Errorf("APFS inode %d has no inode record", id)
+}
+
+// StatID returns the mode and owner of the inode with number id, whatever its
+// type: a file, a directory (the root directory is types.ROOT_DIR_INO_NUM), a
+// symbolic link or a special file. An id without an inode record is an error.
+// It seeks to the inode record alone, without reading the rest of the object's
+// records, however many leaves a large directory or file spans.
+func (r *Reader) StatID(id uint64) (Info, error) {
+	match := func(rec record) int { return kindOrder(rec, id, kindInode) }
+	records, err := r.collect(nil, r.root, match, false, map[uint64]bool{}, 0, nil)
+	if err != nil {
+		return Info{}, err
+	}
+	return recordsInfo(id, records)
+}
+
+// Stat resolves path as Lookup does, without following symbolic links, and
+// returns its entry with the mode and owner of its inode. "/" and "" name the
+// root directory.
+func (r *Reader) Stat(path string) (EntryInfo, error) {
+	entry, err := r.Lookup(path)
+	if err != nil {
+		return EntryInfo{Entry: entry}, err
+	}
+	info, err := r.StatID(entry.ID)
+	return EntryInfo{entry, info}, err
+}
+
+// ReadDirInfoID returns the mode and owner of the directory with inode number
+// id, and its entries sorted by name, each with the mode and owner of its own
+// inode. The directory's Info comes from the same records as its entries; each
+// child costs one descent to its inode record, since a directory record holds
+// only the child's inode number and type. Unlike ReadDirID, an id without an inode
+// record is an error, as is an entry whose inode is missing.
+func (r *Reader) ReadDirInfoID(id uint64) (Info, []EntryInfo, error) {
+	records, err := r.records(id, false)
+	if err != nil {
+		return Info{}, nil, err
+	}
+	dir, err := recordsInfo(id, records)
+	if err != nil {
+		return Info{}, nil, err
+	}
+	entries, err := sortedEntries(records)
+	if err != nil {
+		return Info{}, nil, err
+	}
+	children := make([]EntryInfo, len(entries))
+	for i, entry := range entries {
+		info, err := r.StatID(entry.ID)
+		if err != nil {
+			return Info{}, nil, fmt.Errorf("%s: %w", entry.Name, err)
+		}
+		children[i] = EntryInfo{entry, info}
+	}
+	return dir, children, nil
 }
 
 type readerExtent struct{ logical, physical, length uint64 }
@@ -803,9 +899,8 @@ func dstreamSize(inode []byte) (uint64, error) {
 	return size, nil
 }
 
-// inodeMode converts the Unix mode_t of an inode of at least 92 bytes.
-func inodeMode(inode []byte) fs.FileMode {
-	raw := le.Uint16(inode[80:])
+// fileMode converts the Unix mode_t of an inode.
+func fileMode(raw uint16) fs.FileMode {
 	mode := fs.FileMode(raw & 0777)
 	if raw&04000 != 0 {
 		mode |= fs.ModeSetuid
@@ -871,8 +966,9 @@ func (r *Reader) OpenFileID(id uint64) (*File, error) {
 			extents = append(extents, extent)
 		}
 	}
-	if len(inode) < 92 {
-		return nil, fmt.Errorf("APFS file has no valid inode")
+	info, err := inodeInfo(inode)
+	if err != nil {
+		return nil, err
 	}
 	var file *File
 	if compression != nil {
@@ -905,7 +1001,7 @@ func (r *Reader) OpenFileID(id uint64) (*File, error) {
 			return nil, err
 		}
 	}
-	file.Mode = inodeMode(inode)
+	file.Info = info
 	return file, nil
 }
 

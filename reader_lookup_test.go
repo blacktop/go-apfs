@@ -262,9 +262,11 @@ func TestReaderLookupHashed(t *testing.T) {
 }
 
 // TestReaderLookupReads checks that a lookup on a volume with hashed names
-// reads the path from the root to one leaf instead of the whole directory.
+// reads the path from the root to one leaf instead of the whole directory, and
+// that StatID does so on every volume.
 func TestReaderLookupReads(t *testing.T) {
 	names := dirFixtureNames(4000)
+	leaves := len(names) / dirFixtureFanout
 	for _, volume := range dirFixtureVolumes {
 		image := dirFixture{incompat: volume.incompat, names: names}.build()
 		source := &countingReaderAt{ReaderAt: bytes.NewReader(image)}
@@ -272,17 +274,23 @@ func TestReaderLookupReads(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		opened := source.reads
-		if _, err := r.Lookup("/" + names[len(names)/2]); err != nil {
-			t.Fatal(err)
+		// reads returns the blocks that read reads past those already cached.
+		reads := func(read func() error) int {
+			before := source.reads
+			if err := read(); err != nil {
+				t.Fatal(err)
+			}
+			return source.reads - before
 		}
-		reads := source.reads - opened
-		leaves := len(names) / dirFixtureFanout
-		if volume.hashed && reads >= 10 {
-			t.Fatalf("%s: a seek read %d blocks", volume.name, reads)
+		lookup := reads(func() error { _, err := r.Lookup("/" + names[len(names)/2]); return err })
+		if volume.hashed && lookup >= 10 {
+			t.Fatalf("%s: a seek read %d blocks", volume.name, lookup)
 		}
-		if !volume.hashed && (reads < leaves || reads > leaves+20) {
-			t.Fatalf("%s: a scan read %d blocks of a directory in %d leaves", volume.name, reads, leaves)
+		if !volume.hashed && (lookup < leaves || lookup > leaves+20) {
+			t.Fatalf("%s: a scan read %d blocks of a directory in %d leaves", volume.name, lookup, leaves)
+		}
+		if stat := reads(func() error { _, err := r.StatID(types.ROOT_DIR_INO_NUM); return err }); stat >= 10 {
+			t.Fatalf("%s: StatID read %d blocks of a directory in %d leaves", volume.name, stat, leaves)
 		}
 	}
 }
@@ -336,18 +344,26 @@ func TestDirNameHashVectors(t *testing.T) {
 	}
 }
 
-// TestReaderLookupFixtureDMG verifies hashed Lookup against a real macOS
-// hdiutil-created APFS volume in testdata/test.dmg.
-func TestReaderLookupFixtureDMG(t *testing.T) {
+// openTestDMG opens the APFS container in testdata/test.dmg, closing it when
+// the test ends.
+func openTestDMG(t *testing.T) *Reader {
+	t.Helper()
 	d, err := dmg.Open("testdata/test.dmg", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.Close()
+	t.Cleanup(func() { d.Close() })
 	r, err := OpenReader(d, int64(d.GetSize()))
 	if err != nil {
 		t.Fatal(err)
 	}
+	return r
+}
+
+// TestReaderLookupFixtureDMG verifies hashed Lookup against a real macOS
+// hdiutil-created APFS volume in testdata/test.dmg.
+func TestReaderLookupFixtureDMG(t *testing.T) {
+	r := openTestDMG(t)
 	if !r.hashedNames || !r.foldNames {
 		t.Fatalf("testdata/test.dmg: hashedNames=%v foldNames=%v; want true, true", r.hashedNames, r.foldNames)
 	}
