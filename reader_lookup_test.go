@@ -249,9 +249,23 @@ func TestReaderLookupHashed(t *testing.T) {
 			if got, err := r.Lookup("/sub/inner"); err != nil || got.ID != 10 {
 				t.Fatal(got, err)
 			}
-			// Names are matched exactly on every volume, including those whose
-			// hash folds case; a name that is not ASCII is looked for by a scan.
-			for _, path := range []string{"/missing", "/MIXEDCASE", "/mixedCase", "/file00001.dylib", "/File00001.dylib/x", "/sub/Inner", "/CAFÉ", "/naïve", "/a\x00b"} {
+			// A case-insensitive volume finds an ASCII name whatever the case of
+			// its letters, and gives the entry the name the directory has; any
+			// other volume matches names exactly. A name that is not ASCII is
+			// matched exactly everywhere.
+			folded := map[string]string{"/MIXEDCASE": "MixedCase", "/mixedCase": "MixedCase", "/file00001.dylib": "File00001.dylib", "/sub/Inner": "inner", "/SUB/inner": "inner"}
+			for path, name := range folded {
+				got, err := r.Lookup(path)
+				switch {
+				case !volume.fold:
+					if !errContains(err, "APFS path component missing") {
+						t.Fatalf("Lookup(%q): error = %v, want a missing component", path, err)
+					}
+				case err != nil || got.Name != name:
+					t.Fatalf("Lookup(%q) = %v, %v; want the entry named %q", path, got, err, name)
+				}
+			}
+			for _, path := range []string{"/missing", "/File00001.dylib/x", "/CAFÉ", "/naïve", "/a\x00b"} {
 				_, err := r.Lookup(path)
 				if !errContains(err, "APFS path component missing") {
 					t.Fatalf("Lookup(%q): error = %v, want a missing component", path, err)
@@ -377,8 +391,10 @@ func TestReaderLookupFixtureDMG(t *testing.T) {
 			t.Fatalf("Lookup(%q) = %v, %v; want %v", want.Name, got, err, want)
 		}
 	}
-	if _, err := r.Lookup("/readme.md"); !errContains(err, "APFS path component missing") {
-		t.Fatalf("Lookup(/readme.md): err=%v, want missing component", err)
+	// The volume is case-insensitive, so a name in another case finds the
+	// entry, which keeps the name the directory holds.
+	if got, err := r.Lookup("/readme.md"); err != nil || got.Name != "README.md" {
+		t.Fatalf("Lookup(/readme.md) = %v, %v; want the entry named README.md", got, err)
 	}
 }
 

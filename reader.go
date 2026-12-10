@@ -589,8 +589,10 @@ func sortedEntries(records []record) ([]Entry, error) {
 }
 
 // Lookup resolves a slash-separated path from the root directory to its entry.
-// Names are matched exactly, and symbolic links are not followed; use Readlink
-// to resolve one.
+// Symbolic links are not followed; use Readlink to resolve one. On a
+// case-insensitive volume an ASCII name matches whatever the case of its
+// letters, and the entry has the name the directory holds; a name that is not
+// ASCII, and any name on another volume, is matched exactly.
 //
 // On a volume with hashed directory keys, an ASCII name is found by its key
 // alone, without reading the rest of its directory; any other name, or any
@@ -602,8 +604,8 @@ func (r *Reader) Lookup(path string) (Entry, error) {
 		records, err := r.dirRecords(entry.ID, name)
 		if err == nil {
 			err = scanDirRecords(records, func(n []byte, id uint64, kind uint16) {
-				if child == nil && string(n) == name {
-					child = &Entry{name, id, kind}
+				if child == nil && (string(n) == name || r.foldNames && asciiFoldEqual(string(n), name)) {
+					child = &Entry{string(n), id, kind}
 				}
 			})
 		}
@@ -1259,4 +1261,29 @@ func (r *compressedReader) chunk(index int) ([]byte, error) {
 	}
 	r.cache.Add(index, data)
 	return data, nil
+}
+
+// asciiFoldEqual reports whether two ASCII names differ at most in the case of
+// their letters, as a case-insensitive volume takes them for one name. A name
+// that is not ASCII is equal only to itself: folding it needs Unicode tables.
+func asciiFoldEqual(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range len(a) {
+		x, y := a[i], b[i]
+		if x >= 0x80 || y >= 0x80 {
+			return a == b
+		}
+		if 'A' <= x && x <= 'Z' {
+			x += 'a' - 'A'
+		}
+		if 'A' <= y && y <= 'Z' {
+			y += 'a' - 'A'
+		}
+		if x != y {
+			return false
+		}
+	}
+	return true
 }
