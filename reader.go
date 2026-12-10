@@ -417,6 +417,12 @@ func objectMatch(object uint64, physical bool) func(record) int {
 	return func(rec record) int { return cmp.Compare(rec.treeID(physical), object) }
 }
 
+// kindOrder orders a file-system key against the records of object of one
+// kind, since file-system keys sort by object and then kind.
+func kindOrder(rec record, object, kind uint64) int {
+	return cmp.Or(cmp.Compare(rec.object(), object), cmp.Compare(rec.kind(), kind))
+}
+
 // collect appends the records under the node at address for which match
 // returns 0 to result. match orders a key against the wanted range: negative
 // if the key sorts before it, positive if after. It is the one descent for
@@ -488,17 +494,9 @@ func (r *Reader) collect(result []record, address uint64, match func(record) int
 	return result, nil
 }
 
-// scanDir validates every entry of a directory and passes each to visit in
-// on-disk order. The name aliases a cached block and is only valid in visit.
-func (r *Reader) scanDir(id uint64, visit func(name []byte, id uint64, kind uint16)) error {
-	records, err := r.records(id, false)
-	if err != nil {
-		return err
-	}
-	return scanDirRecords(records, visit)
-}
-
-// scanDirRecords is scanDir over the records already read for a directory.
+// scanDirRecords validates every entry among a directory's records and passes
+// each to visit in on-disk order. The name aliases a cached block and is only
+// valid in visit.
 func scanDirRecords(records []record, visit func(name []byte, id uint64, kind uint16)) error {
 	for _, rec := range records {
 		if rec.kind() != kindDirRec {
@@ -555,14 +553,10 @@ var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 func (r *Reader) dirRecords(dir uint64, name string) ([]record, error) {
 	hash, hashed := dirNameHash(name, r.foldNames)
 	hashed = hashed && r.hashedNames
-	// File-system keys sort by object, then kind, then for a hashed
-	// directory record by hash and name. A record of dir too short to hold a
-	// hash matches, so that scanDirRecords reports it.
+	// A hashed directory record sorts next by hash and name. A record of dir
+	// too short to hold a hash matches, so that scanDirRecords reports it.
 	match := func(rec record) int {
-		if c := cmp.Compare(rec.object(), dir); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(rec.kind(), kindDirRec); c != 0 || !hashed || len(rec.key) < 12 {
+		if c := kindOrder(rec, dir, kindDirRec); c != 0 || !hashed || len(rec.key) < 12 {
 			return c
 		}
 		return cmp.Compare(le.Uint32(rec.key[8:])&types.J_DREC_HASH_MASK, hash)
@@ -650,9 +644,7 @@ func recordsInfo(id uint64, records []record) (Info, error) {
 // It seeks to the inode record alone, without reading the rest of the object's
 // records, however many leaves a large directory or file spans.
 func (r *Reader) StatID(id uint64) (Info, error) {
-	match := func(rec record) int {
-		return cmp.Or(cmp.Compare(rec.object(), id), cmp.Compare(rec.kind(), kindInode))
-	}
+	match := func(rec record) int { return kindOrder(rec, id, kindInode) }
 	records, err := r.collect(nil, r.root, match, false, map[uint64]bool{}, 0, nil)
 	if err != nil {
 		return Info{}, err

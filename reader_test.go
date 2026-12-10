@@ -13,7 +13,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/blacktop/go-apfs/pkg/disk/dmg"
 	"github.com/blacktop/go-apfs/types"
 	"github.com/blacktop/lzfse-cgo"
 )
@@ -350,32 +349,37 @@ func rangedFixtureWith(first string, owned bool) []byte {
 		le.PutUint32(r.v[76:], gid)
 		return r
 	}
-	// Leaf records sort by object, then kind: the root directory's inode
-	// record, if any, comes before its directory records.
-	var rootInode []rec
-	dirrecs := []rec{
+	fileMode := uint16(types.REG) | 0755
+	if owned {
+		fileMode = uint16(types.REG) | 04755
+	}
+	leaf := []rec{
 		dirrec(first, 3, uint16(types.DT_REG)),
 		dirrec("link", 4, uint16(types.DT_LNK)),
 		dirrec("stream.cmp", 5, uint16(types.DT_REG)),
-	}
-	file3, link4 := inode(3, 7, uint16(types.REG)|0755), inode(4, 0, uint16(types.LNK)|0755)
-	var tmp []rec
-	if owned {
-		rootInode = []rec{own(inode(types.ROOT_DIR_INO_NUM, 0, uint16(types.DIR)|0750), 0, 80)}
-		dirrecs = append(dirrecs, dirrec("tmp", 7, uint16(types.DT_DIR)))
-		file3 = own(inode(3, 7, uint16(types.REG)|04755), 0, 80)
-		link4 = own(link4, 501, 20)
-		tmp = []rec{own(inode(7, 0, uint16(types.DIR)|01777), 0, 0)}
-	}
-	leaf := slices.Concat(rootInode, dirrecs, []rec{
-		file3,
+		inode(3, 7, fileMode),
 		// An embedded resource fork that the plain file never needs.
 		xattr(3, types.XATTR_RESOURCEFORK_EA_NAME, xattrEmbedded, []byte("fork")),
-		link4,
+		inode(4, 0, uint16(types.LNK)|0755),
 		xattr(4, types.XATTR_SYMLINK_EA_NAME, xattrEmbedded, []byte("fixture.loctable\x00")),
 		inode(5, 0, uint16(types.REG)|0644),
 		xattr(5, types.XATTR_DECMPFS_EA_NAME, xattrStream, u64s(6, uint64(len(cmpHeader)), 0, 0, 0, 0)),
-	}, tmp)
+	}
+	if owned {
+		own(leaf[3], 0, 80)
+		own(leaf[5], 501, 20)
+		leaf = append(leaf,
+			dirrec("tmp", 7, uint16(types.DT_DIR)),
+			own(inode(types.ROOT_DIR_INO_NUM, 0, uint16(types.DIR)|0750), 0, 80),
+			own(inode(7, 0, uint16(types.DIR)|01777), 0, 0),
+		)
+	}
+	// Leaf records sort by object, then kind, keeping directory records in
+	// the order given.
+	slices.SortStableFunc(leaf, func(a, b rec) int {
+		other := record{key: b.k}
+		return kindOrder(record{key: a.k}, other.object(), other.kind())
+	})
 	node(7, sealedLeaf, 0, leaf)
 	hash := sha256.Sum256(block(7))
 	child := append(u64s(1), hash[:]...)
@@ -498,15 +502,7 @@ func TestReaderOwners(t *testing.T) {
 // testdata/test.dmg, made by a user with uid 501 and gid 20. It holds a root
 // directory and one file, with no setuid, setgid or sticky bit anywhere.
 func TestReaderOwnersImage(t *testing.T) {
-	d, err := dmg.Open("testdata/test.dmg", &dmg.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
-	r, err := OpenReader(d, int64(d.GetSize()))
-	if err != nil {
-		t.Fatal(err)
-	}
+	r := openTestDMG(t)
 	dir, children, err := r.ReadDirInfoID(types.ROOT_DIR_INO_NUM)
 	if err != nil {
 		t.Fatal(err)
