@@ -253,19 +253,22 @@ func TestReaderLookupHashed(t *testing.T) {
 			// its letters, and gives the entry the name the directory has; any
 			// other volume matches names exactly. A name that is not ASCII is
 			// matched exactly everywhere.
-			folded := map[string]string{"/MIXEDCASE": "MixedCase", "/mixedCase": "MixedCase", "/file00001.dylib": "File00001.dylib", "/sub/Inner": "inner", "/SUB/inner": "inner"}
-			for path, name := range folded {
-				got, err := r.Lookup(path)
-				switch {
-				case !volume.fold:
-					if !errContains(err, "APFS path component missing") {
-						t.Fatalf("Lookup(%q): error = %v, want a missing component", path, err)
-					}
-				case err != nil || got.Name != name:
-					t.Fatalf("Lookup(%q) = %v, %v; want the entry named %q", path, got, err, name)
+			folded := []struct{ path, name string }{
+				{"/MIXEDCASE", "MixedCase"},
+				{"/mixedCase", "MixedCase"},
+				{"/file00001.dylib", "File00001.dylib"},
+				{"/sub/Inner", "inner"},
+				{"/SUB/inner", "inner"},
+			}
+			missing := []string{"/missing", "/File00001.dylib/x", "/CAFÉ", "/naïve", "/a\x00b"}
+			for _, f := range folded {
+				if !volume.fold {
+					missing = append(missing, f.path)
+				} else if got, err := r.Lookup(f.path); err != nil || got.Name != f.name {
+					t.Fatalf("Lookup(%q) = %v, %v; want the entry named %q", f.path, got, err, f.name)
 				}
 			}
-			for _, path := range []string{"/missing", "/File00001.dylib/x", "/CAFÉ", "/naïve", "/a\x00b"} {
+			for _, path := range missing {
 				_, err := r.Lookup(path)
 				if !errContains(err, "APFS path component missing") {
 					t.Fatalf("Lookup(%q): error = %v, want a missing component", path, err)

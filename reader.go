@@ -89,7 +89,7 @@ type Reader struct {
 	extentRoot  uint64
 	sealed      bool // the volume sets APFS_INCOMPAT_SEALED_VOLUME
 	hashedNames bool // directory keys hold a name hash: the volume is case- or normalization-insensitive
-	foldNames   bool // name hashes are case-folded: the volume is case-insensitive
+	foldNames   bool // ASCII names fold case, in hashes and lookups: the volume is case-insensitive
 	cache       *lru.Cache[uint64, *readerBlock]
 }
 
@@ -535,8 +535,8 @@ func dirNameHash(name string, fold bool) (uint32, bool) {
 		if c >= 0x80 {
 			return 0, false
 		}
-		if fold && 'A' <= c && c <= 'Z' {
-			c += 'a' - 'A'
+		if fold {
+			c = asciiLower(c)
 		}
 		units[4*i] = c
 	}
@@ -545,6 +545,29 @@ func dirNameHash(name string, fold bool) (uint32, bool) {
 }
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
+
+// asciiFoldEqual reports whether two ASCII names are one name on a
+// case-insensitive volume, differing at most in the case of their letters, as
+// dirNameHash folds them. A name that is not ASCII is never equal to another:
+// folding it needs Unicode tables.
+func asciiFoldEqual(a []byte, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range len(a) {
+		if a[i] >= 0x80 || b[i] >= 0x80 || asciiLower(a[i]) != asciiLower(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiLower(c byte) byte {
+	if 'A' <= c && c <= 'Z' {
+		return c + 'a' - 'A'
+	}
+	return c
+}
 
 // dirRecords returns the directory records of dir that can be named name. On a
 // volume with hashed directory keys, those are the records whose hash matches,
@@ -588,15 +611,14 @@ func sortedEntries(records []record) ([]Entry, error) {
 	return entries, nil
 }
 
-// Lookup resolves a slash-separated path from the root directory to its entry.
-// Symbolic links are not followed; use Readlink to resolve one. On a
-// case-insensitive volume an ASCII name matches whatever the case of its
-// letters, and the entry has the name the directory holds; a name that is not
-// ASCII, and any name on another volume, is matched exactly.
+// Lookup resolves a slash-separated path from the root directory to its entry,
+// which has the name the directory holds. Symbolic links are not followed; use
+// Readlink to resolve one.
 //
-// On a volume with hashed directory keys, an ASCII name is found by its key
-// alone, without reading the rest of its directory; any other name, or any
-// name on another volume, by reading the directory's records.
+// On a case-insensitive volume an ASCII name matches whatever the case of its
+// letters; any other name is matched exactly. On a volume with hashed
+// directory keys, an ASCII name is found by its key alone, without reading the
+// rest of its directory; any other name by reading the directory's records.
 func (r *Reader) Lookup(path string) (Entry, error) {
 	entry := Entry{Name: "/", ID: types.ROOT_DIR_INO_NUM, Type: uint16(types.DT_DIR)}
 	for _, name := range strings.FieldsFunc(path, func(c rune) bool { return c == '/' }) {
@@ -604,7 +626,7 @@ func (r *Reader) Lookup(path string) (Entry, error) {
 		records, err := r.dirRecords(entry.ID, name)
 		if err == nil {
 			err = scanDirRecords(records, func(n []byte, id uint64, kind uint16) {
-				if child == nil && (string(n) == name || r.foldNames && asciiFoldEqual(string(n), name)) {
+				if child == nil && (string(n) == name || r.foldNames && asciiFoldEqual(n, name)) {
 					child = &Entry{string(n), id, kind}
 				}
 			})
@@ -1261,29 +1283,4 @@ func (r *compressedReader) chunk(index int) ([]byte, error) {
 	}
 	r.cache.Add(index, data)
 	return data, nil
-}
-
-// asciiFoldEqual reports whether two ASCII names differ at most in the case of
-// their letters, as a case-insensitive volume takes them for one name. A name
-// that is not ASCII is equal only to itself: folding it needs Unicode tables.
-func asciiFoldEqual(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range len(a) {
-		x, y := a[i], b[i]
-		if x >= 0x80 || y >= 0x80 {
-			return a == b
-		}
-		if 'A' <= x && x <= 'Z' {
-			x += 'a' - 'A'
-		}
-		if 'A' <= y && y <= 'Z' {
-			y += 'a' - 'A'
-		}
-		if x != y {
-			return false
-		}
-	}
-	return true
 }
