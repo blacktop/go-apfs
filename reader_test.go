@@ -212,6 +212,46 @@ func errContains(err error, want string) bool {
 	return err != nil && strings.Contains(err.Error(), want)
 }
 
+// testRecord is a B-tree record for a test node.
+type testRecord struct{ k, v []byte }
+
+// testKey returns a file-system key of size bytes for an object and kind.
+func testKey(id, kind uint64, size int) []byte {
+	b := make([]byte, size)
+	le.PutUint64(b, id|kind<<types.OBJ_TYPE_SHIFT)
+	return b
+}
+
+// writeTestNode lays records out in b as a B-tree node with variable-size
+// entries, leaving its object header for the caller to fill and seal.
+func writeTestNode(b []byte, flags, level uint16, records []testRecord) {
+	le.PutUint16(b[32:], flags)
+	le.PutUint16(b[34:], level)
+	le.PutUint32(b[36:], uint32(len(records)))
+	le.PutUint16(b[42:], uint16(len(records)*8))
+	kb := 56 + len(records)*8
+	kp := 0
+	vp := readerBlockSize
+	if flags&nodeRoot != 0 {
+		vp -= 40
+	}
+	ve := vp
+	for i, r := range records {
+		loc := 56 + i*8
+		le.PutUint16(b[loc:], uint16(kp))
+		le.PutUint16(b[loc+2:], uint16(len(r.k)))
+		copy(b[kb+kp:], r.k)
+		kp += len(r.k)
+		vp -= len(r.v)
+		copy(b[vp:], r.v)
+		le.PutUint16(b[loc+4:], uint16(ve-vp))
+		le.PutUint16(b[loc+6:], uint16(len(r.v)))
+	}
+	if kb+kp > vp {
+		panic("test node overflows its block")
+	}
+}
+
 func rangedFixture() []byte { return rangedFixtureNamed("fixture.loctable") }
 
 // rangedFixtureNamed builds the fixture with its first directory entry named
@@ -248,7 +288,7 @@ func rangedFixtureNamed(first string) []byte {
 	le.PutUint64(b[48:], 5)
 	le.PutUint64(b[16:], 1)
 	seal(b)
-	type rec struct{ k, v []byte }
+	type rec = testRecord
 	u64s := func(values ...uint64) []byte {
 		b := make([]byte, 0, len(values)*8)
 		for _, v := range values {
@@ -258,40 +298,14 @@ func rangedFixtureNamed(first string) []byte {
 	}
 	pair := func(oid, physical uint64) rec { return rec{u64s(oid, 1), u64s(0, physical)} }
 	node := func(index int, flags uint16, level uint16, records []rec) {
-		b := block(index)
-		le.PutUint16(b[32:], flags)
-		le.PutUint16(b[34:], level)
-		le.PutUint32(b[36:], uint32(len(records)))
-		le.PutUint16(b[42:], uint16(len(records)*8))
-		kb := 56 + len(records)*8
-		kp := 0
-		vp := readerBlockSize
-		if flags&nodeRoot != 0 {
-			vp -= 40
-		}
-		ve := vp
-		for i, r := range records {
-			loc := 56 + i*8
-			le.PutUint16(b[loc:], uint16(kp))
-			le.PutUint16(b[loc+2:], uint16(len(r.k)))
-			copy(b[kb+kp:], r.k)
-			kp += len(r.k)
-			vp -= len(r.v)
-			copy(b[vp:], r.v)
-			le.PutUint16(b[loc+4:], uint16(ve-vp))
-			le.PutUint16(b[loc+6:], uint16(len(r.v)))
-		}
+		writeTestNode(block(index), flags, level, records)
 		if flags&nodeNoHeader == 0 {
-			seal(b)
+			seal(block(index))
 		}
 	}
 	node(2, rootLeaf, 0, []rec{pair(100, 3)})
 	node(5, rootLeaf, 0, []rec{pair(200, 6), pair(201, 7)})
-	key := func(id, kind uint64, size int) []byte {
-		b := make([]byte, size)
-		le.PutUint64(b, id|kind<<types.OBJ_TYPE_SHIFT)
-		return b
-	}
+	key := testKey
 	dirrec := func(name string, id uint64, kind uint16) rec {
 		k := key(types.ROOT_DIR_INO_NUM, kindDirRec, 12+len(name)+1)
 		le.PutUint32(k[8:], uint32(len(name)+1))
