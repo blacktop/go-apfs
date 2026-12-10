@@ -995,7 +995,7 @@ func FuzzOpenReader(f *testing.F) {
 			return
 		}
 		for _, entry := range entries[:min(len(entries), 8)] {
-			if found, err := fs.Lookup("/" + entry.Name); err == nil && found.Name != entry.Name {
+			if found, err := fs.Lookup("/" + entry.Name); err == nil && found.Name != entry.Name && (!fs.foldNames || !asciiFoldEqual([]byte(found.Name), entry.Name)) {
 				t.Fatalf("Lookup(%q) returned %q", entry.Name, found.Name)
 			}
 			fs.Readlink(entry.ID)

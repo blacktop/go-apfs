@@ -240,32 +240,40 @@ func TestReaderLookupHashed(t *testing.T) {
 			if err != nil || len(entries) != len(names)+1 {
 				t.Fatal(len(entries), err)
 			}
+			byName := make(map[string]Entry, len(entries))
 			for _, want := range entries {
+				byName[want.Name] = want
 				got, err := r.Lookup("/" + want.Name)
 				if err != nil || got != want {
 					t.Fatalf("Lookup(%q) = %v, %v; want %v", want.Name, got, err, want)
 				}
 			}
-			if got, err := r.Lookup("/sub/inner"); err != nil || got.ID != 10 {
-				t.Fatal(got, err)
+			inner, err := r.Lookup("/sub/inner")
+			if err != nil || inner.ID != 10 {
+				t.Fatal(inner, err)
 			}
 			// A case-insensitive volume finds an ASCII name whatever the case of
 			// its letters, and gives the entry the name the directory has; any
 			// other volume matches names exactly. A name that is not ASCII is
 			// matched exactly everywhere.
-			folded := []struct{ path, name string }{
-				{"/MIXEDCASE", "MixedCase"},
-				{"/mixedCase", "MixedCase"},
-				{"/file00001.dylib", "File00001.dylib"},
-				{"/sub/Inner", "inner"},
-				{"/SUB/inner", "inner"},
+			folded := []struct {
+				path string
+				want Entry
+			}{
+				{"/MIXEDCASE", byName["MixedCase"]},
+				{"/mixedCase", byName["MixedCase"]},
+				{"/file00001.dylib", byName["File00001.dylib"]},
+				{"/" + strings.ToUpper(a), byName[a]},
+				{"/" + strings.ToUpper(b), byName[b]},
+				{"/sub/Inner", inner},
+				{"/SUB/inner", inner},
 			}
-			missing := []string{"/missing", "/File00001.dylib/x", "/CAFÉ", "/naïve", "/a\x00b"}
+			missing := []string{"/missing", "/File00001.dylib/x", "/Café", "/CAFÉ", "/naïve", "/a\x00b"}
 			for _, f := range folded {
 				if !volume.fold {
 					missing = append(missing, f.path)
-				} else if got, err := r.Lookup(f.path); err != nil || got.Name != f.name {
-					t.Fatalf("Lookup(%q) = %v, %v; want the entry named %q", f.path, got, err, f.name)
+				} else if got, err := r.Lookup(f.path); err != nil || got != f.want {
+					t.Fatalf("Lookup(%q) = %v, %v; want %v", f.path, got, err, f.want)
 				}
 			}
 			for _, path := range missing {
@@ -275,6 +283,37 @@ func TestReaderLookupHashed(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestReaderLookupExactPreferred checks that on a case-insensitive volume, if a
+// malformed directory contains entries differing only in ASCII case, Lookup
+// prefers the exact match over a case-folded match.
+func TestReaderLookupExactPreferred(t *testing.T) {
+	image := dirFixture{
+		incompat: uint64(types.APFS_INCOMPAT_CASE_INSENSITIVE),
+		names:    []string{"Dup", "dup"},
+	}.build()
+	r := openTestReader(t, image)
+	entries, err := r.ReadDirID(types.ROOT_DIR_INO_NUM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := make(map[string]Entry, len(entries))
+	for _, e := range entries {
+		byName[e.Name] = e
+	}
+	for _, tc := range []struct {
+		path string
+		want Entry
+	}{
+		{"/Dup", byName["Dup"]},
+		{"/dup", byName["dup"]},
+		{"/DUP", byName["Dup"]},
+	} {
+		if got, err := r.Lookup(tc.path); err != nil || got != tc.want {
+			t.Fatalf("Lookup(%q) = %v, %v; want %v", tc.path, got, err, tc.want)
+		}
 	}
 }
 
@@ -388,7 +427,11 @@ func TestReaderLookupFixtureDMG(t *testing.T) {
 	if err != nil || len(entries) == 0 {
 		t.Fatalf("ReadDirID(root): entries=%v err=%v", entries, err)
 	}
+	var readme Entry
 	for _, want := range entries {
+		if want.Name == "README.md" {
+			readme = want
+		}
 		got, err := r.Lookup("/" + want.Name)
 		if err != nil || got != want {
 			t.Fatalf("Lookup(%q) = %v, %v; want %v", want.Name, got, err, want)
@@ -396,8 +439,8 @@ func TestReaderLookupFixtureDMG(t *testing.T) {
 	}
 	// The volume is case-insensitive, so a name in another case finds the
 	// entry, which keeps the name the directory holds.
-	if got, err := r.Lookup("/readme.md"); err != nil || got.Name != "README.md" {
-		t.Fatalf("Lookup(/readme.md) = %v, %v; want the entry named README.md", got, err)
+	if got, err := r.Lookup("/readme.md"); err != nil || got != readme {
+		t.Fatalf("Lookup(/readme.md) = %v, %v; want %v", got, err, readme)
 	}
 }
 

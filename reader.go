@@ -548,8 +548,8 @@ var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
 // asciiFoldEqual reports whether two ASCII names are one name on a
 // case-insensitive volume, differing at most in the case of their letters, as
-// dirNameHash folds them. A name that is not ASCII is never equal to another:
-// folding it needs Unicode tables.
+// dirNameHash folds them. It returns false if either name contains a non-ASCII
+// byte, since folding non-ASCII names needs Unicode tables.
 func asciiFoldEqual(a []byte, b string) bool {
 	if len(a) != len(b) {
 		return false
@@ -623,10 +623,13 @@ func (r *Reader) Lookup(path string) (Entry, error) {
 	entry := Entry{Name: "/", ID: types.ROOT_DIR_INO_NUM, Type: uint16(types.DT_DIR)}
 	for _, name := range strings.FieldsFunc(path, func(c rune) bool { return c == '/' }) {
 		var child *Entry
+		var exact bool
 		records, err := r.dirRecords(entry.ID, name)
 		if err == nil {
 			err = scanDirRecords(records, func(n []byte, id uint64, kind uint16) {
-				if child == nil && (string(n) == name || r.foldNames && asciiFoldEqual(n, name)) {
+				if !exact && string(n) == name {
+					child, exact = &Entry{name, id, kind}, true
+				} else if child == nil && r.foldNames && asciiFoldEqual(n, name) {
 					child = &Entry{string(n), id, kind}
 				}
 			})
