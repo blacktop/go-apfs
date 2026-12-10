@@ -515,9 +515,11 @@ func TestReaderOwnersImage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The image's own times are whenever it was made: there, and then set aside.
+	// The image's own times are whenever it was made: set, and then put aside.
+	// They need not follow Created: a copy can keep an older access or
+	// modification time on a new inode.
 	timeless := func(i Info) Info {
-		if i.Created <= 0 || i.Modified < i.Created || i.Changed < i.Created || i.Accessed < i.Created {
+		if i.Created <= 0 || i.Modified <= 0 || i.Changed <= 0 || i.Accessed <= 0 {
 			t.Fatalf("times of %+v", i)
 		}
 		i.Created, i.Modified, i.Changed, i.Accessed = 0, 0, 0, 0
@@ -530,12 +532,14 @@ func TestReaderOwnersImage(t *testing.T) {
 	if len(children) != 1 {
 		t.Fatalf("children = %+v, want one", children)
 	}
-	children[0].Info = timeless(children[0].Info)
+	stat := children[0].Info
+	children[0].Info = timeless(stat)
 	want := EntryInfo{Entry{"README.md", 16, uint16(types.DT_REG)}, Info{Mode: 0644, RawMode: uint16(types.REG) | 0644, UID: 501, GID: 20}}
 	if children[0] != want {
 		t.Fatalf("children = %+v, want %+v", children, want)
 	}
-	if file, err := r.OpenFileID(want.ID); err != nil || file.Mode != 0644 || file.UID != 501 || file.GID != 20 {
+	// An open file has the same Info, times and flags included.
+	if file, err := r.OpenFileID(want.ID); err != nil || file.Info != stat {
 		t.Fatal(file, err)
 	}
 }

@@ -131,10 +131,11 @@ type Entry struct {
 	Type uint16
 }
 
-// Info is the ownership and mode of an inode, as its inode record holds them.
-// Mode is the type and permission bits, including setuid, setgid and sticky,
-// as an fs.FileMode; RawMode is the same mode_t as stored on disk, such as
-// 0o041777 for a sticky world-writable directory. UID and GID are the owner.
+// Info is the mode, owner, flags and times of an inode, as its inode record
+// holds them. Mode is the type and permission bits, including setuid, setgid
+// and sticky, as an fs.FileMode; RawMode is the same mode_t as stored on disk,
+// such as 0o041777 for a sticky world-writable directory. UID and GID are the
+// owner.
 //
 // Flags is the inode's BSD flags (st_flags), such as SF_RESTRICTED. Created,
 // Modified, Changed and Accessed are its four times, in nanoseconds since
@@ -157,7 +158,7 @@ type EntryInfo struct {
 
 // File reads the logical contents of a file, decompressing as needed. Size is
 // its length in bytes; reads that reach it return io.EOF. Its Info, the
-// inode's mode and owner, is set on files returned by OpenFileID.
+// inode's mode, owner, flags and times, is set on files returned by OpenFileID.
 type File struct {
 	io.ReaderAt
 	Size int64
@@ -679,7 +680,7 @@ func recordsInfo(id uint64, records []record) (Info, error) {
 	return Info{}, fmt.Errorf("APFS inode %d has no inode record", id)
 }
 
-// StatID returns the mode and owner of the inode with number id, whatever its
+// StatID returns the Info of the inode with number id, whatever its
 // type: a file, a directory (the root directory is types.ROOT_DIR_INO_NUM), a
 // symbolic link or a special file. An id without an inode record is an error.
 // It seeks to the inode record alone, without reading the rest of the object's
@@ -694,7 +695,7 @@ func (r *Reader) StatID(id uint64) (Info, error) {
 }
 
 // Stat resolves path as Lookup does, without following symbolic links, and
-// returns its entry with the mode and owner of its inode. "/" and "" name the
+// returns its entry with the Info of its inode. "/" and "" name the
 // root directory.
 func (r *Reader) Stat(path string) (EntryInfo, error) {
 	entry, err := r.Lookup(path)
@@ -705,9 +706,8 @@ func (r *Reader) Stat(path string) (EntryInfo, error) {
 	return EntryInfo{entry, info}, err
 }
 
-// ReadDirInfoID returns the mode and owner of the directory with inode number
-// id, and its entries sorted by name, each with the mode and owner of its own
-// inode. The directory's Info comes from the same records as its entries; each
+// ReadDirInfoID returns the Info of the directory with inode number id, and
+// its entries sorted by name, each with the Info of its own inode. The directory's Info comes from the same records as its entries; each
 // child costs one descent to its inode record, since a directory record holds
 // only the child's inode number and type. Unlike ReadDirID, an id without an inode
 // record is an error, as is an entry whose inode is missing.
