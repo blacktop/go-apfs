@@ -7,8 +7,10 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/blacktop/go-apfs/pkg/disk/dmg"
 	"github.com/blacktop/go-apfs/types"
 )
 
@@ -17,6 +19,9 @@ import (
 type dirFixture struct {
 	incompat uint64 // volume incompatible features
 	names    []string
+	// extraHashes supplies on-disk hashes for non-ASCII fixture names that
+	// dirNameHash intentionally declines to hash.
+	extraHashes map[string]uint32
 	// splitBefore starts a new leaf at each of these names, so that a range
 	// of equal hashes can span two leaves.
 	splitBefore map[string]bool
@@ -50,11 +55,13 @@ func (f dirFixture) build() []byte {
 	dirrecs := func(parent uint64, entries []drec) []rec {
 		for i := range entries {
 			if hashed {
-				h, ok := dirNameHash(entries[i].name, fold)
-				if !ok {
+				if h, ok := f.extraHashes[entries[i].name]; ok {
+					entries[i].hash = h
+				} else if h, ok := dirNameHash(entries[i].name, fold); ok {
+					entries[i].hash = h
+				} else {
 					panic("fixture name is not ASCII: " + entries[i].name)
 				}
-				entries[i].hash = h
 			}
 		}
 		slices.SortFunc(entries, func(a, b drec) int {
@@ -213,8 +220,13 @@ func TestReaderLookupHashed(t *testing.T) {
 	for _, volume := range dirFixtureVolumes {
 		t.Run(volume.name, func(t *testing.T) {
 			a, b := collidingNames(t, volume.fold)
-			names := append(dirFixtureNames(2000), a, b, "MixedCase", "mixedcase0")
-			fixture := dirFixture{incompat: volume.incompat, names: names, splitBefore: map[string]bool{}}
+			names := append(dirFixtureNames(2000), a, b, "MixedCase", "mixedcase0", "café")
+			fixture := dirFixture{
+				incompat:    volume.incompat,
+				names:       names,
+				extraHashes: map[string]uint32{"café": 0x12345400},
+				splitBefore: map[string]bool{},
+			}
 			if volume.hashed {
 				// Start a leaf at whichever of the pair sorts second.
 				fixture.splitBefore[max(a, b)] = true
@@ -239,7 +251,7 @@ func TestReaderLookupHashed(t *testing.T) {
 			}
 			// Names are matched exactly on every volume, including those whose
 			// hash folds case; a name that is not ASCII is looked for by a scan.
-			for _, path := range []string{"/missing", "/MIXEDCASE", "/mixedCase", "/file00001.dylib", "/File00001.dylib/x", "/sub/Inner", "/café", "/a\x00b"} {
+			for _, path := range []string{"/missing", "/MIXEDCASE", "/mixedCase", "/file00001.dylib", "/File00001.dylib/x", "/sub/Inner", "/CAFÉ", "/naïve", "/a\x00b"} {
 				_, err := r.Lookup(path)
 				if !errContains(err, "APFS path component missing") {
 					t.Fatalf("Lookup(%q): error = %v, want a missing component", path, err)
@@ -289,6 +301,68 @@ func TestReaderLookupShortRecord(t *testing.T) {
 	r = openTestReader(t, image)
 	if _, err := r.Lookup("/a"); !errContains(err, "short APFS directory record") {
 		t.Fatalf("error = %v, want a short directory record", err)
+	}
+}
+
+// TestDirNameHashVectors checks dirNameHash against on-disk hashes produced by
+// macOS hdiutil (testdata/test.dmg), as well as length and ASCII boundaries.
+func TestDirNameHashVectors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fold bool
+		want uint32
+		ok   bool
+	}{
+		{"private-dir", true, 0xaca68c00, true},
+		{"root", true, 0xb671e400, true},
+		{"root", false, 0xb671e400, true},
+		{"README.md", true, 0x83bd5c00, true},
+		{"readme.md", false, 0x83bd5c00, true},
+		{"café", true, 0, false},
+		{"café", false, 0, false},
+		{strings.Repeat("a", 256), true, 0, false},
+	} {
+		got, ok := dirNameHash(tc.name, tc.fold)
+		if ok != tc.ok || got != tc.want {
+			t.Fatalf("dirNameHash(%q, fold=%v) = (%#08x, %v); want (%#08x, %v)", tc.name, tc.fold, got, ok, tc.want, tc.ok)
+		}
+	}
+	if _, ok := dirNameHash(strings.Repeat("a", 255), true); !ok {
+		t.Fatal("dirNameHash rejected 255-byte ASCII name")
+	}
+	folded, _ := dirNameHash("README.md", true)
+	if unfolded, _ := dirNameHash("README.md", false); unfolded == folded {
+		t.Fatalf("expected case-sensitive hash for README.md to differ from folded hash %#08x", folded)
+	}
+}
+
+// TestReaderLookupFixtureDMG verifies hashed Lookup against a real macOS
+// hdiutil-created APFS volume in testdata/test.dmg.
+func TestReaderLookupFixtureDMG(t *testing.T) {
+	d, err := dmg.Open("testdata/test.dmg", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	r, err := OpenReader(d, int64(d.GetSize()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.hashedNames || !r.foldNames {
+		t.Fatalf("testdata/test.dmg: hashedNames=%v foldNames=%v; want true, true", r.hashedNames, r.foldNames)
+	}
+	entries, err := r.ReadDirID(types.ROOT_DIR_INO_NUM)
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("ReadDirID(root): entries=%v err=%v", entries, err)
+	}
+	for _, want := range entries {
+		got, err := r.Lookup("/" + want.Name)
+		if err != nil || got != want {
+			t.Fatalf("Lookup(%q) = %v, %v; want %v", want.Name, got, err, want)
+		}
+	}
+	if _, err := r.Lookup("/readme.md"); !errContains(err, "APFS path component missing") {
+		t.Fatalf("Lookup(/readme.md): err=%v, want missing component", err)
 	}
 }
 
