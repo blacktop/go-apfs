@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/zlib"
 	"crypto/sha256"
+	"crypto/sha3"
+	"crypto/sha512"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -259,16 +261,16 @@ func rangedFixture() []byte { return rangedFixtureNamed("fixture.loctable") }
 // rangedFixtureNamed builds the fixture with its first directory entry named
 // first.
 func rangedFixtureNamed(first string) []byte {
-	return rangedFixtureWith(first, false, uint32(types.APFS_HASH_SHA256))
+	return rangedFixtureWith(first, false, uint32(types.APFS_HASH_SHA256), nil)
 }
 
 // ownedFixture is the fixture with owners on its inodes, an inode record for
 // the root directory, and a sticky subdirectory "tmp" (inode 7).
 func ownedFixture() []byte {
-	return rangedFixtureWith("fixture.loctable", true, uint32(types.APFS_HASH_SHA256))
+	return rangedFixtureWith("fixture.loctable", true, uint32(types.APFS_HASH_SHA256), nil)
 }
 
-func rangedFixtureWith(first string, owned bool, hashType uint32) []byte {
+func rangedFixtureWith(first string, owned bool, hashType uint32, sum func([]byte) []byte) []byte {
 	const integrityBlock = 9
 	const payloadBlock = 10
 	const (
@@ -400,9 +402,8 @@ func rangedFixtureWith(first string, owned bool, hashType uint32) []byte {
 		return kindOrder(record{key: a.k}, other.object(), other.kind())
 	})
 	node(7, sealedLeaf, 0, leaf)
-	sum, _ := sealHash(hashType)
 	if sum == nil {
-		sum, _ = sealHash(uint32(types.APFS_HASH_DEFAULT))
+		sum = func(b []byte) []byte { s := sha256.Sum256(b); return s[:] }
 	}
 	child := append(u64s(1), sum(block(7))...)
 	// The index key is the first key of its child.
@@ -452,51 +453,35 @@ func TestReaderSealedVolume(t *testing.T) {
 }
 
 func TestReaderSealedHashTypes(t *testing.T) {
-	for _, hashType := range []uint32{
-		uint32(types.APFS_HASH_SHA256),
-		uint32(types.APFS_HASH_SHA512_256),
-		uint32(types.APFS_HASH_SHA384),
-		uint32(types.APFS_HASH_SHA512),
-		sealedHashSHA3_256,
+	for _, tc := range []struct {
+		hashType uint32
+		sum      func([]byte) []byte
+	}{
+		{uint32(types.APFS_HASH_SHA512_256), func(b []byte) []byte { s := sha512.Sum512_256(b); return s[:] }},
+		{uint32(types.APFS_HASH_SHA384), func(b []byte) []byte { s := sha512.Sum384(b); return s[:] }},
+		{uint32(types.APFS_HASH_SHA512), func(b []byte) []byte { s := sha512.Sum512(b); return s[:] }},
+		{sealedHashSHA3_256, func(b []byte) []byte { s := sha3.Sum256(b); return s[:] }},
 	} {
-		image := rangedFixtureWith("fixture.loctable", false, hashType)
+		image := rangedFixtureWith("fixture.loctable", false, tc.hashType, tc.sum)
 		fs := openTestReader(t, image)
-		entry, err := fs.Lookup("/fixture.loctable")
-		if err != nil {
-			t.Fatalf("hash %#x: %v", hashType, err)
+		if _, data := readTestFile(t, fs, 3); data != "fixture" {
+			t.Fatalf("hash %#x: got %q", tc.hashType, data)
 		}
-		if _, data := readTestFile(t, fs, entry.ID); data != "fixture" {
-			t.Fatalf("hash %#x: got %q", hashType, data)
-		}
-
 		testBlock(image, 7)[2000] ^= 1
-		fs = openTestReader(t, image)
-		if _, err := fs.Lookup("/fixture.loctable"); !errContains(err, "hash mismatch") {
-			t.Fatalf("hash %#x: changed child error = %v, want hash mismatch", hashType, err)
+		if _, err := openTestReader(t, image).Lookup("/fixture.loctable"); !errContains(err, "hash mismatch") {
+			t.Fatalf("hash %#x: changed child error = %v, want hash mismatch", tc.hashType, err)
 		}
 	}
 
-	// A SHA-256 digest (32 bytes) must be rejected when SHA3-256 is declared.
-	image := rangedFixtureWith("fixture.loctable", false, uint32(types.APFS_HASH_SHA256))
-	meta := testBlock(image, 9)
-	le.PutUint32(meta[40:], sealedHashSHA3_256)
-	sealTestBlock(meta)
-	fs := openTestReader(t, image)
-	if _, err := fs.Lookup("/fixture.loctable"); !errContains(err, "hash mismatch") {
-		t.Fatalf("SHA-256 child under SHA3-256: error = %v, want hash mismatch", err)
-	}
-
-	// A SHA-256 digest (32 bytes) must be rejected when SHA-512 (64 bytes) is declared.
-	le.PutUint32(meta[40:], uint32(types.APFS_HASH_SHA512))
-	sealTestBlock(meta)
-	fs = openTestReader(t, image)
-	if _, err := fs.Lookup("/fixture.loctable"); !errContains(err, "invalid sealed child") {
+	// A 32-byte digest must be rejected when SHA-512 (64 bytes) is declared.
+	image := rangedFixtureWith("fixture.loctable", false, uint32(types.APFS_HASH_SHA512), nil)
+	if _, err := openTestReader(t, image).Lookup("/fixture.loctable"); !errContains(err, "invalid sealed child") {
 		t.Fatalf("32-byte child under SHA-512: error = %v, want invalid sealed child", err)
 	}
 }
 
 func TestReaderRejectsInvalidIntegrityMeta(t *testing.T) {
-	image := rangedFixtureWith("fixture.loctable", false, 0x107)
+	image := rangedFixtureWith("fixture.loctable", false, 0x107, nil)
 	if _, err := OpenReader(bytes.NewReader(image), int64(len(image))); !errContains(err, "unsupported APFS seal hash type") {
 		t.Fatalf("unsupported hash type: error = %v", err)
 	}
