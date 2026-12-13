@@ -6,6 +6,7 @@ import (
 	"compress/zlib"
 	"crypto/sha256"
 	"crypto/sha3"
+	"crypto/sha512"
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
@@ -92,7 +93,8 @@ type Reader struct {
 	root        uint64
 	extentRoot  uint64
 	sealed      bool // the volume sets APFS_INCOMPAT_SEALED_VOLUME
-	sealedSHA3  bool // the volume declares SHA3-256 instead of SHA-256
+	sealSum     func([]byte) []byte
+	sealSize    int
 	hashedNames bool // directory keys hold a name hash: the volume is case- or normalization-insensitive
 	foldNames   bool // ASCII names fold case, in hashes and lookups: the volume is case-insensitive
 	cache       *lru.Cache[uint64, *readerBlock]
@@ -105,8 +107,7 @@ type Reader struct {
 type readerBlock struct {
 	data        []byte
 	checksummed bool
-	sum         [sha256.Size]byte
-	summed      bool
+	sum         []byte
 }
 
 type record struct{ key, value []byte }
@@ -246,6 +247,7 @@ func OpenReader(source io.ReaderAt, size int64) (*Reader, error) {
 	r.extentRoot = le.Uint64(volume[1032:])
 	incompat := le.Uint64(volume[56:])
 	r.sealed = incompat&uint64(types.APFS_INCOMPAT_SEALED_VOLUME) != 0
+	r.sealSum, r.sealSize = sealHash(uint32(types.APFS_HASH_DEFAULT))
 	if r.sealed {
 		integrityOID := le.Uint64(volume[1024:]) // apfs_integrity_meta_oid
 		metaAddress, err := r.mapping(r.omap, integrityOID, r.transaction)
@@ -256,14 +258,13 @@ func OpenReader(source io.ReaderAt, size int64) (*Reader, error) {
 		if err != nil {
 			return nil, fmt.Errorf("APFS integrity metadata: %w", err)
 		}
-		if le.Uint32(meta[24:])&types.OBJECT_TYPE_MASK != uint32(types.OBJECT_TYPE_INTEGRITY_META) {
+		if le.Uint32(meta[24:])&types.OBJECT_TYPE_MASK != uint32(types.OBJECT_TYPE_INTEGRITY_META) ||
+			le.Uint32(meta[32:]) < types.INTEGRITY_META_VERSION_1 {
 			return nil, fmt.Errorf("invalid APFS integrity metadata object")
 		}
-		switch hashType := le.Uint32(meta[40:]); hashType { // im_hash_type
-		case uint32(types.APFS_HASH_SHA256):
-		case sealedHashSHA3_256:
-			r.sealedSHA3 = true
-		default:
+		hashType := le.Uint32(meta[40:]) // im_hash_type
+		r.sealSum, r.sealSize = sealHash(hashType)
+		if r.sealSum == nil {
 			return nil, fmt.Errorf("unsupported APFS seal hash type %#x", hashType)
 		}
 	}
@@ -275,6 +276,25 @@ func OpenReader(source io.ReaderAt, size int64) (*Reader, error) {
 		return nil, err
 	}
 	return r, nil
+}
+
+// sealHash returns the hash function and digest size for a sealed volume's
+// declared apfs_hash_type_t, or nil and 0 if unsupported.
+func sealHash(hashType uint32) (func([]byte) []byte, int) {
+	switch hashType {
+	case uint32(types.APFS_HASH_SHA256):
+		return func(b []byte) []byte { s := sha256.Sum256(b); return s[:] }, sha256.Size
+	case uint32(types.APFS_HASH_SHA512_256):
+		return func(b []byte) []byte { s := sha512.Sum512_256(b); return s[:] }, sha512.Size256
+	case uint32(types.APFS_HASH_SHA384):
+		return func(b []byte) []byte { s := sha512.Sum384(b); return s[:] }, sha512.Size384
+	case uint32(types.APFS_HASH_SHA512):
+		return func(b []byte) []byte { s := sha512.Sum512(b); return s[:] }, sha512.Size
+	case sealedHashSHA3_256:
+		return func(b []byte) []byte { s := sha3.Sum256(b); return s[:] }, 32
+	default:
+		return nil, 0
+	}
 }
 
 // readFull fills p from source at off. io.ReaderAt allows a read that ends at
@@ -309,15 +329,10 @@ func (r *Reader) treeBlock(address uint64, hash []byte) ([]byte, error) {
 		return nil, err
 	}
 	if len(hash) > 0 {
-		if !block.summed {
-			if r.sealedSHA3 {
-				block.sum = sha3.Sum256(block.data)
-			} else {
-				block.sum = sha256.Sum256(block.data)
-			}
-			block.summed = true
+		if block.sum == nil {
+			block.sum = r.sealSum(block.data)
 		}
-		if !bytes.Equal(hash, block.sum[:]) {
+		if !bytes.Equal(hash, block.sum) {
 			return nil, fmt.Errorf("APFS child hash mismatch")
 		}
 	}
@@ -515,11 +530,11 @@ func (r *Reader) collect(result []record, address uint64, match func(record) int
 		var childHash []byte
 		if !physical {
 			if node.flags&nodeHashed != 0 {
-				if len(rec.value) < 8+sha256.Size || child > ^uint64(0)-r.rootOID {
+				if len(rec.value) < 8+r.sealSize || child > ^uint64(0)-r.rootOID {
 					return nil, fmt.Errorf("invalid sealed child")
 				}
 				child += r.rootOID
-				childHash = rec.value[8 : 8+sha256.Size]
+				childHash = rec.value[8 : 8+r.sealSize]
 			}
 			child, err = r.mapping(r.omap, child, r.transaction)
 			if err != nil {
