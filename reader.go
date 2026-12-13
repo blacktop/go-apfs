@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"compress/zlib"
 	"crypto/sha256"
+	"crypto/sha3"
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
@@ -36,6 +37,9 @@ const (
 	// decmpfsMagic is the decmpfs FourCC "cmpf", stored on disk as the bytes
 	// "fpmc" and read here as a little-endian uint32.
 	decmpfsMagic = 0x636d7066
+
+	// Newer SystemOS images declare SHA3-256 over 4 KiB tree nodes.
+	sealedHashSHA3_256 = 0x106
 )
 
 // Builtin-typed views of the constants in package types, whose named types
@@ -74,8 +78,8 @@ var le = binary.LittleEndian
 // Every block must pass its object checksum. The one exception is a header-less
 // node of the file-system or file-extent tree on a volume that declares
 // APFS_INCOMPAT_SEALED_VOLUME. Children of a hashed file-system tree node are
-// also verified against the SHA-256 their parent holds. The volume seal itself
-// is not verified.
+// also checked with the volume's declared hash algorithm against the digest
+// their parent holds. The volume seal itself is not verified.
 //
 // Memory use is bounded by fixed-size caches. A Reader is not safe for
 // concurrent use and never closes its source.
@@ -88,6 +92,7 @@ type Reader struct {
 	root        uint64
 	extentRoot  uint64
 	sealed      bool // the volume sets APFS_INCOMPAT_SEALED_VOLUME
+	sealedSHA3  bool // the volume declares SHA3-256 instead of SHA-256
 	hashedNames bool // directory keys hold a name hash: the volume is case- or normalization-insensitive
 	foldNames   bool // ASCII names fold case, in hashes and lookups: the volume is case-insensitive
 	cache       *lru.Cache[uint64, *readerBlock]
@@ -95,8 +100,8 @@ type Reader struct {
 
 // readerBlock is a cached block. checksummed records whether its object
 // checksum verified, so a header-less node cached for a sealed tree is never
-// handed to a caller that requires a checksum. sum is its SHA-256 once a
-// sealed parent has asked for it.
+// handed to a caller that requires a checksum. sum is its digest using the
+// volume's hash algorithm once a sealed parent has asked for it.
 type readerBlock struct {
 	data        []byte
 	checksummed bool
@@ -241,6 +246,28 @@ func OpenReader(source io.ReaderAt, size int64) (*Reader, error) {
 	r.extentRoot = le.Uint64(volume[1032:])
 	incompat := le.Uint64(volume[56:])
 	r.sealed = incompat&uint64(types.APFS_INCOMPAT_SEALED_VOLUME) != 0
+	if r.sealed {
+		integrityOID := le.Uint64(volume[1024:]) // apfs_integrity_meta_oid
+		metaAddress, err := r.mapping(r.omap, integrityOID, r.transaction)
+		if err != nil {
+			return nil, fmt.Errorf("APFS integrity metadata mapping: %w", err)
+		}
+		meta, err := r.block(metaAddress)
+		if err != nil {
+			return nil, fmt.Errorf("APFS integrity metadata: %w", err)
+		}
+		if le.Uint32(meta[24:])&types.OBJECT_TYPE_MASK != uint32(types.OBJECT_TYPE_INTEGRITY_META) {
+			return nil, fmt.Errorf("invalid APFS integrity metadata object")
+		}
+		switch hashType := le.Uint32(meta[40:]); hashType { // im_hash_type
+		case uint32(types.APFS_HASH_SHA256):
+		case sealedHashSHA3_256:
+			r.sealedSHA3 = true
+		default:
+			return nil, fmt.Errorf("unsupported APFS seal hash type %#x", hashType)
+		}
+	}
+
 	r.foldNames = incompat&uint64(types.APFS_INCOMPAT_CASE_INSENSITIVE) != 0
 	r.hashedNames = r.foldNames || incompat&uint64(types.APFS_INCOMPAT_NORMALIZATION_INSENSITIVE) != 0
 	r.root, err = r.mapping(r.omap, r.rootOID, r.transaction)
@@ -275,7 +302,7 @@ func (r *Reader) block(address uint64) ([]byte, error) {
 
 // treeBlock returns a file-system or file-extent tree node. On a sealed volume
 // the node may be header-less instead of checksummed, and a non-empty hash
-// must match its SHA-256.
+// must match the digest for the volume's declared hash algorithm.
 func (r *Reader) treeBlock(address uint64, hash []byte) ([]byte, error) {
 	block, err := r.load(address, r.sealed)
 	if err != nil {
@@ -283,7 +310,12 @@ func (r *Reader) treeBlock(address uint64, hash []byte) ([]byte, error) {
 	}
 	if len(hash) > 0 {
 		if !block.summed {
-			block.sum, block.summed = sha256.Sum256(block.data), true
+			if r.sealedSHA3 {
+				block.sum = sha3.Sum256(block.data)
+			} else {
+				block.sum = sha256.Sum256(block.data)
+			}
+			block.summed = true
 		}
 		if !bytes.Equal(hash, block.sum[:]) {
 			return nil, fmt.Errorf("APFS child hash mismatch")
