@@ -443,6 +443,12 @@ func TestReaderSealedVolume(t *testing.T) {
 	if _, err := fs.Readlink(entries[0].ID); err == nil {
 		t.Fatal("read a link target from a regular file")
 	}
+	if value, ok, err := fs.Xattr(entries[1].ID, types.XATTR_SYMLINK_EA_NAME); err != nil || !ok || string(bytes.TrimSuffix(value, []byte{0})) != entries[0].Name {
+		t.Fatal(value, ok, err)
+	}
+	if value, ok, err := fs.Xattr(entries[0].ID, "com.apple.rootless"); err != nil || ok || value != nil {
+		t.Fatal("an attribute the file does not have:", value, ok, err)
+	}
 	if file, data := readTestFile(t, fs, entries[2].ID); data != "hello" || file.Mode != 0644 {
 		t.Fatal(data, file.Mode)
 	}

@@ -1235,6 +1235,36 @@ func (r *Reader) xattrValue(x *xattr, limit int64) ([]byte, error) {
 	return value, nil
 }
 
+// readerMaxXattr is the largest extended attribute Xattr reads.
+const readerMaxXattr = 1 << 20
+
+// Xattr returns the value of the extended attribute name of the inode with
+// number id, and whether the inode has one of that name.
+func (r *Reader) Xattr(id uint64, name string) ([]byte, bool, error) {
+	records, err := r.records(id, false)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, rec := range records {
+		if rec.kind() != kindXattr {
+			continue
+		}
+		got, x, err := parseXattr(rec)
+		if err != nil {
+			return nil, false, err
+		}
+		if got != name {
+			continue
+		}
+		value, err := r.xattrValue(x, readerMaxXattr)
+		if err != nil {
+			return nil, false, err
+		}
+		return value, true, nil
+	}
+	return nil, false, nil
+}
+
 // Readlink returns the target of the symbolic link with inode number id.
 func (r *Reader) Readlink(id uint64) (string, error) {
 	records, err := r.records(id, false)
