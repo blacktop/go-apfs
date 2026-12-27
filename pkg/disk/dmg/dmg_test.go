@@ -14,6 +14,9 @@ import (
 	"github.com/blacktop/go-plist"
 )
 
+// Callers may write Config without field names, so its fields must not change.
+var _ = Config{"", "", true}
+
 func TestOpen(t *testing.T) {
 	type args struct {
 		name string

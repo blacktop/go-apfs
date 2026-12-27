@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"github.com/blacktop/go-plist"
 	lzfse "github.com/blacktop/lzfse-cgo"
-	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/ulikunitz/xz"
 	"github.com/ulikunitz/xz/lzma"
 	boundedxz "github.com/xi2/xz"
@@ -150,16 +149,14 @@ func testPartition(t *testing.T) (*DMG, *countingReader, []byte) {
 	data := append(bytes.Repeat([]byte{'A'}, 128), bytes.Repeat([]byte{'B'}, 128)...)
 	r := &countingReader{data: data}
 	sr := io.NewSectionReader(r, 0, int64(len(data)))
-	b := Partition{udifBlockData: udifBlockData{StartSector: 1, SectorCount: 1, BuffersNeeded: 1}, sr: sr, Chunks: []udifBlockChunk{
+	blocks := udifBlockData{StartSector: 1, SectorCount: 1}
+	b := Partition{udifBlockData: blocks, CacheBytes: 128, sr: sr, Chunks: []udifBlockChunk{
 		{Type: UNCOMPRESSED, DiskOffset: 512, DiskLength: 128, CompressedLength: 128},
 		{Type: UNCOMPRESSED, DiskOffset: 640, DiskLength: 128, CompressedOffset: 128, CompressedLength: 128},
 		{Type: ZERO_FILL, DiskOffset: 768, DiskLength: 256},
 	}}
-	cache, err := lru.New[int, []byte](1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	d := &DMG{Footer: UDIFResourceFile{SectorCount: 2}, Partitions: []Partition{b}, sr: sr, cache: cache}
+	d := &DMG{Footer: UDIFResourceFile{SectorCount: 2}, Partitions: []Partition{b}, sr: sr}
+	d.Partitions[0].cache = newChunkCache(128)
 	return d, r, append(append([]byte(nil), data...), make([]byte, 256)...)
 }
 
@@ -558,6 +555,43 @@ func TestLargeRawChunkIsStreamed(t *testing.T) {
 
 	if err := newPartition(COMPRESS_ZLIB).Write(bufio.NewWriter(io.Discard)); err == nil || !strings.Contains(err.Error(), "out of range") {
 		t.Fatalf("compressed chunk over the ceiling: %v", err)
+	}
+}
+
+// gptBomb is an image whose GPT table is chunks chunk records of length zeros.
+func gptBomb(chunks, length uint64) *DMG {
+	block := Partition{Name: "Primary GPT Table"}
+	block.SectorCount = chunks * length / sectorSize
+	for i := range chunks {
+		block.Chunks = append(block.Chunks,
+			udifBlockChunk{Type: ZERO_FILL, DiskOffset: i * length, DiskLength: length})
+	}
+	d := &DMG{Partitions: []Partition{block}}
+	d.Footer.SectorCount = block.SectorCount
+	return d
+}
+
+// TestDecodePartitionStops checks that only the chunks that are needed of a
+// partition are decoded, since a few records can describe far more zeros.
+func TestDecodePartitionStops(t *testing.T) {
+	const length = 1 << 20
+	d := gptBomb(100, length)
+	for _, size := range []int{1, sectorSize, length, length + 1} {
+		data, err := d.decodePartition(&d.Partitions[0], size)
+		if err != nil || len(data) < size || len(data) > size+length {
+			t.Fatalf("decoded %d bytes for %d: %v", len(data), size, err)
+		}
+	}
+}
+
+func TestGPTEntryLimit(t *testing.T) {
+	d := gptBomb(100, 1<<20)
+	if partitions, err := d.gptPartitions(128); err != nil || len(partitions) != 128 {
+		t.Fatalf("read %d entries: %v", len(partitions), err)
+	}
+	_, err := d.gptPartitions(maxGPTEntries + 1)
+	if err == nil || !strings.Contains(err.Error(), "more than the limit") {
+		t.Fatalf("error = %v, want the entry limit", err)
 	}
 }
 

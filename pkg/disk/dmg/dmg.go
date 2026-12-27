@@ -12,7 +12,6 @@ import (
 	"math"
 	"os"
 	"strings"
-	"unicode/utf16"
 
 	"github.com/apex/log"
 	"github.com/blacktop/go-apfs/pkg/adc"
@@ -20,7 +19,6 @@ import (
 	"github.com/blacktop/go-apfs/types"
 	"github.com/blacktop/go-plist"
 	lzfse "github.com/blacktop/lzfse-cgo"
-	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/ulikunitz/xz/lzma"
 	"github.com/vbauerster/mpb/v7"
 	"github.com/vbauerster/mpb/v7/decor"
@@ -52,6 +50,10 @@ const (
 	maxDecodedChunkSize    = 64 << 20
 	maxCompressedChunkSize = 64 << 20
 	maxLZMADictionary      = xz.DefaultDictMax
+	// maxGPTEntries bounds the GPT table that Load holds in memory, to 8 MiB.
+	// It is 512 times the 128 entries of testdata/test.dmg, which hdiutil made
+	// and which has the largest table measured.
+	maxGPTEntries = 1 << 16
 )
 
 var ErrEncrypted = errors.New("DMG is encrypted")
@@ -71,9 +73,6 @@ type DMG struct {
 	Partitions []Partition
 
 	firstAPFSPartition int
-
-	cache        *lru.Cache[int, []byte]
-	evictCounter uint64
 
 	config Config
 
@@ -191,7 +190,7 @@ type udifBlockData struct {
 	StartSector      uint64 // Logical block offset and length, in sectors.
 	SectorCount      uint64
 	DataOffset       uint64
-	BuffersNeeded    uint32
+	BuffersNeeded    uint32 // decompression buffer size, in sectors
 	BlockDescriptors uint32
 	Reserved         [6]uint32
 	Checksum         UDIFChecksum
@@ -205,8 +204,18 @@ type Partition struct {
 	Name   string
 	Chunks []udifBlockChunk
 
+	// CacheBytes is the most bytes of decoded chunks that ReadAt keeps. Zero
+	// selects DefaultCacheBytes. A chunk larger than this is not kept, so each
+	// read of it decodes it again.
+	//
+	// It is read once: by DMG.Load for the partition that DMG.ReadAt reads, and
+	// by the first ReadAt for any other. To set it for DMG.ReadAt, set it on
+	// &d.Partitions[i], since DMG.Partition returns a copy, between NewDMG and
+	// DMG.Load. Open calls Load itself.
+	CacheBytes int64
+
 	sr    *io.SectionReader
-	cache *lru.Cache[int, []byte] // LRU cache for decompressed chunks
+	cache *chunkCache
 }
 
 type udifBlockChunkType uint32
@@ -320,21 +329,6 @@ func (b *Partition) Write(w *bufio.Writer, bar ...*mpb.Bar) error {
 
 var _ io.ReaderAt = (*Partition)(nil)
 
-// initCache initializes the LRU cache for decompressed chunks if not already initialized
-func (b *Partition) initCache() error {
-	if b.cache != nil {
-		return nil
-	}
-	// Use BuffersNeeded from the partition metadata, default to 256 if not set
-	cacheSize := int(b.BuffersNeeded)
-	if cacheSize == 0 {
-		cacheSize = 256
-	}
-	var err error
-	b.cache, err = lru.New[int, []byte](cacheSize)
-	return err
-}
-
 // findChunkIndex uses binary search to find the chunk containing the given offset
 func (b *Partition) findChunkIndex(off int64) int {
 	beg := 0
@@ -355,14 +349,14 @@ func (b *Partition) findChunkIndex(off int64) int {
 }
 
 func (b *Partition) ReadAt(p []byte, off int64) (int, error) {
-	if err := b.initCache(); err != nil {
-		return 0, fmt.Errorf("failed to initialize cache: %w", err)
+	if b.cache == nil {
+		b.cache = newChunkCache(b.CacheBytes)
 	}
 	return b.readAt(p, off, b.cache)
 }
 
 // readAt shares validation and EOF behavior with DMG.ReadAt. A nil cache disables caching.
-func (b *Partition) readAt(p []byte, off int64, cache *lru.Cache[int, []byte]) (n int, err error) {
+func (b *Partition) readAt(p []byte, off int64, cache *chunkCache) (int, error) {
 	if off < 0 {
 		return 0, fmt.Errorf("negative read offset: %d", off)
 	}
@@ -376,75 +370,98 @@ func (b *Partition) readAt(p []byte, off int64, cache *lru.Cache[int, []byte]) (
 	if uint64(off) >= size {
 		return 0, io.EOF
 	}
-	remaining := min(uint64(len(p)), size-uint64(off))
-	absolute := start + uint64(off)
-	chunkIdx := b.findChunkIndex(int64(absolute))
-	if chunkIdx < 0 {
-		return 0, fmt.Errorf("no chunk at offset %d: %w", absolute, io.ErrUnexpectedEOF)
-	}
-	for remaining > 0 && chunkIdx < len(b.Chunks) {
-		chunk := b.Chunks[chunkIdx]
-		if chunk.Type == COMMENT || chunk.Type == LAST_BLOCK {
-			chunkIdx++
-			continue
-		}
-		if err := b.validateChunkRange(chunk); err != nil {
-			return n, err
-		}
-		if absolute < chunk.DiskOffset || absolute-chunk.DiskOffset >= chunk.DiskLength {
-			return n, fmt.Errorf("chunk gap at offset %d: %w", absolute, io.ErrUnexpectedEOF)
-		}
-		if chunk.Type == ZERO_FILL || chunk.Type == IGNORED {
-			count := min(chunk.DiskLength-(absolute-chunk.DiskOffset), remaining)
-			clear(p[n : n+int(count)])
-			n += int(count)
-			absolute += count
-			remaining -= count
-			chunkIdx++
-			continue
-		}
-		if chunk.Type == UNCOMPRESSED && chunk.DiskLength > maxDecodedChunkSize {
-			// Too large to decode into the cache: read the requested range from the image.
-			diff := absolute - chunk.DiskOffset
-			count := min(chunk.DiskLength-diff, remaining)
-			if got, err := b.sr.ReadAt(p[n:n+int(count)], int64(chunk.CompressedOffset+diff)); uint64(got) != count {
-				if err == nil {
-					err = io.ErrUnexpectedEOF
-				}
-				return n + got, fmt.Errorf("chunk %d: %w", chunkIdx, err)
-			}
-			n += int(count)
-			absolute += count
-			remaining -= count
-			chunkIdx++
-			continue
-		}
-		var data []byte
-		var found bool
-		if cache != nil {
-			data, found = cache.Get(chunkIdx)
-		}
-		if !found {
-			data, err = b.decompressChunk(chunk)
-			if err != nil {
-				return n, fmt.Errorf("chunk %d: %w", chunkIdx, err)
-			}
-			if cache != nil {
-				cache.Add(chunkIdx, data)
-			}
-		}
-		diff := absolute - chunk.DiskOffset
-		count := min(uint64(len(data))-diff, remaining)
-		n += copy(p[n:], data[diff:diff+count])
-		absolute += count
-		remaining -= count
-		chunkIdx++
-	}
-	if remaining != 0 {
-		return n, io.ErrUnexpectedEOF
+	want := p[:min(uint64(len(p)), size-uint64(off))]
+	n, err := b.readRange(want, start+uint64(off), cache)
+	if err != nil {
+		return n, err
 	}
 	if n < len(p) {
 		return n, io.EOF
+	}
+	return n, nil
+}
+
+// readRange fills p from consecutive chunks, starting at the absolute offset.
+func (b *Partition) readRange(p []byte, absolute uint64, cache *chunkCache) (int, error) {
+	index := b.findChunkIndex(int64(absolute))
+	if index < 0 {
+		return 0, fmt.Errorf("no chunk at offset %d: %w", absolute, io.ErrUnexpectedEOF)
+	}
+	n := 0
+	for ; n < len(p) && index < len(b.Chunks); index++ {
+		count, err := b.readChunk(p[n:], absolute+uint64(n), index, cache)
+		n += count
+		if err != nil {
+			return n, err
+		}
+	}
+	if n < len(p) {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, nil
+}
+
+// readChunk reads from the absolute offset up to the end of one chunk. A
+// marker chunk holds no data.
+func (b *Partition) readChunk(
+	p []byte, absolute uint64, index int, cache *chunkCache,
+) (int, error) {
+	chunk := b.Chunks[index]
+	if chunk.Type == COMMENT || chunk.Type == LAST_BLOCK {
+		return 0, nil
+	}
+	if err := b.validateChunkRange(chunk); err != nil {
+		return 0, err
+	}
+	if absolute < chunk.DiskOffset || absolute-chunk.DiskOffset >= chunk.DiskLength {
+		return 0, fmt.Errorf("chunk gap at offset %d: %w", absolute, io.ErrUnexpectedEOF)
+	}
+	within := absolute - chunk.DiskOffset
+	p = p[:min(uint64(len(p)), chunk.DiskLength-within)]
+	if chunk.Type == ZERO_FILL || chunk.Type == IGNORED {
+		clear(p)
+		return len(p), nil
+	}
+	return b.readChunkData(p, within, index, cache)
+}
+
+// readChunkData fills p from the offset within into a chunk that has data.
+func (b *Partition) readChunkData(
+	p []byte, within uint64, index int, cache *chunkCache,
+) (int, error) {
+	chunk := b.Chunks[index]
+	if chunk.Type == UNCOMPRESSED &&
+		(chunk.DiskLength > maxDecodedChunkSize || !cache.fits(chunk.DiskLength)) {
+		// Too large to copy into the cache: read the requested range from the image.
+		n, err := b.readRaw(p, int64(chunk.CompressedOffset+within))
+		if err != nil {
+			return n, fmt.Errorf("chunk %d: %w", index, err)
+		}
+		return n, nil
+	}
+	data, found := cache.get(index)
+	if !found {
+		var err error
+		if data, err = b.decompressChunk(chunk); err != nil {
+			return 0, fmt.Errorf("chunk %d: %w", index, err)
+		}
+		cache.add(index, data)
+	}
+	return copy(p, data[within:]), nil
+}
+
+// readRaw fills p from the image offset off. A full read may end in io.EOF. If
+// it ends in any other error, none of its bytes count as read.
+func (b *Partition) readRaw(p []byte, off int64) (int, error) {
+	n, err := b.sr.ReadAt(p, off)
+	if n < len(p) {
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
+		return n, err
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		return 0, err
 	}
 	return n, nil
 }
@@ -930,105 +947,122 @@ func (d *DMG) Partition(name string) (*Partition, error) {
 
 // Load parses and verifies the GPT
 func (d *DMG) Load() error {
+	block, err := d.Partition("Primary GPT Header")
+	if err != nil {
+		log.Debugf("failed to load and verify GPT: %v", err)
+		return nil
+	}
+	var header gpt.Header
+	data, err := d.decodePartition(block, binary.Size(header))
+	if err != nil {
+		return err
+	}
+	if err := binary.Read(bytes.NewReader(data), binary.LittleEndian, &header); err != nil {
+		return fmt.Errorf("failed to read %T: %w", header, err)
+	}
+	if err := header.Verify(); err != nil {
+		return fmt.Errorf("failed to verify GPT header: %w", err)
+	}
+	partitions, err := d.gptPartitions(header.EntriesCount)
+	if err != nil {
+		return err
+	}
+	return d.selectPartition(partitions)
+}
 
+// decodePartition returns the contents of a partition up to the end of the
+// chunk that completes the first size bytes. It leaves the rest, since a few
+// chunk records can describe more zeros than memory holds.
+func (d *DMG) decodePartition(block *Partition, size int) ([]byte, error) {
+	if err := d.validatePartition(block); err != nil {
+		return nil, err
+	}
 	var out bytes.Buffer
-
-	/* Primary GPT Header */
-	if block, err := d.Partition("Primary GPT Header"); err == nil {
-		if err := d.validatePartition(block); err != nil {
-			return err
+	for i, chunk := range block.Chunks {
+		if out.Len() >= size {
+			break
 		}
-		for i, chunk := range block.Chunks {
-			data, err := block.decompressChunk(chunk)
+		data, err := block.decompressChunk(chunk)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decompress chunk %d in block %s: %w",
+				i, block.Name, err)
+		}
+		out.Write(data)
+	}
+	return out.Bytes(), nil
+}
+
+// gptPartitions reads count entries of the primary GPT table.
+func (d *DMG) gptPartitions(count uint32) ([]gpt.Partition, error) {
+	if count > maxGPTEntries {
+		return nil, fmt.Errorf("GPT has %d entries, more than the limit of %d",
+			count, maxGPTEntries)
+	}
+	block, err := d.Partition("Primary GPT Table")
+	if err != nil {
+		return nil, fmt.Errorf("failed to load and verify GPT: %w", err)
+	}
+	size := int(count) * binary.Size(gpt.Partition{})
+	data, err := d.decodePartition(block, size)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) < size {
+		return nil, fmt.Errorf("GPT entries exceed table length: %w", io.ErrUnexpectedEOF)
+	}
+	partitions := make([]gpt.Partition, count)
+	if err := binary.Read(bytes.NewReader(data), binary.LittleEndian, &partitions); err != nil {
+		return nil, fmt.Errorf("failed to load and verify GPT: %w", err)
+	}
+	return partitions, nil
+}
+
+// selectPartition makes ReadAt read the last APFS or HFS+ partition of the GPT
+// that has a block map.
+func (d *DMG) selectPartition(partitions []gpt.Partition) error {
+	found := false
+	for _, part := range partitions {
+		switch part.Type.String() {
+		case gpt.None:
+		case gpt.HFSPlus, gpt.Apple_APFS:
+			matched, err := d.matchPartition(part)
 			if err != nil {
-				return fmt.Errorf("failed to decompress chunk %d in block %s: %w", i, block.Name, err)
-			}
-			out.Write(data)
-		}
-
-		var g gpt.GUIDPartitionTable
-		if err := binary.Read(bytes.NewReader(out.Bytes()), binary.LittleEndian, &g.Header); err != nil {
-			return fmt.Errorf("failed to read %T: %w", g.Header, err)
-		}
-
-		if err := g.Header.Verify(); err != nil {
-			return fmt.Errorf("failed to verify GPT header: %w", err)
-		}
-
-		out.Reset()
-
-		/* Primary GPT Table */
-		if block, err := d.Partition("Primary GPT Table"); err == nil {
-			if err := d.validatePartition(block); err != nil {
 				return err
 			}
-			for i, chunk := range block.Chunks {
-				data, err := block.decompressChunk(chunk)
-				if err != nil {
-					return fmt.Errorf("failed to decompress chunk %d in block %s: %w", i, block.Name, err)
-				}
-				out.Write(data)
-			}
-
-			if uint64(g.Header.EntriesCount) > uint64(out.Len()/binary.Size(gpt.Partition{})) {
-				return fmt.Errorf("GPT entries exceed table length: %w", io.ErrUnexpectedEOF)
-			}
-			g.Partitions = make([]gpt.Partition, g.Header.EntriesCount)
-			if err := binary.Read(bytes.NewReader(out.Bytes()), binary.LittleEndian, &g.Partitions); err != nil {
-				return fmt.Errorf("failed to load and verify GPT: %w", err)
-			}
-
-			// find first APFS partition
-			found := false
-			for _, part := range g.Partitions {
-				switch part.Type.String() {
-				case gpt.None:
-				case gpt.HFSPlus:
-					fallthrough
-				case gpt.Apple_APFS:
-					if part.StartingLBA > part.EndingLBA || part.EndingLBA >= d.Footer.SectorCount {
-						return fmt.Errorf("GPT partition range out of bounds")
-					}
-					for i, block := range d.Partitions {
-						if block.udifBlockData.StartSector == part.StartingLBA {
-							if err := d.validatePartition(&block); err != nil {
-								return err
-							}
-							if block.SectorCount != part.EndingLBA-part.StartingLBA+1 {
-								return fmt.Errorf("GPT partition size does not match block map")
-							}
-							found = true
-							d.firstAPFSPartition = i
-							cacheSize := max(int(block.BuffersNeeded), 1)
-							// setup sector cache
-							d.cache, err = lru.NewWithEvict(cacheSize, func(k int, v []byte) {
-								log.Warn("evicted item from DMG read cache (maybe we should increase it)")
-								d.evictCounter++
-							})
-							if err != nil {
-								return fmt.Errorf("failed to initialize DMG read cache: %w", err)
-							}
-						}
-					}
-				default:
-					parts := make([]uint16, len(part.PartitionNameUTF16)/binary.Size(uint16(0)))
-					if err := binary.Read(bytes.NewReader(part.PartitionNameUTF16[:]), binary.LittleEndian, &parts); err != nil {
-						return fmt.Errorf("failed to read partition name: %w", err)
-					}
-					log.Debugf("skipping partition: %s", string(utf16.Decode(parts)))
-				}
-			}
-			if !found {
-				return fmt.Errorf("failed to find Apple_APFS partition in DMG")
-			}
-		} else {
-			return fmt.Errorf("failed to load and verify GPT: %w", err)
+			found = found || matched
+		default:
+			log.Debugf("skipping partition: %s", part.Name())
 		}
-	} else {
-		log.Debugf("failed to load and verify GPT: %v", err)
 	}
-
+	if !found {
+		return fmt.Errorf("failed to find Apple_APFS partition in DMG")
+	}
 	return nil
+}
+
+// matchPartition selects the block map that starts where a GPT partition does,
+// and reports whether there is one.
+func (d *DMG) matchPartition(part gpt.Partition) (bool, error) {
+	if part.StartingLBA > part.EndingLBA || part.EndingLBA >= d.Footer.SectorCount {
+		return false, fmt.Errorf("GPT partition range out of bounds")
+	}
+	found := false
+	for i := range d.Partitions {
+		block := &d.Partitions[i]
+		if block.StartSector != part.StartingLBA {
+			continue
+		}
+		if err := d.validatePartition(block); err != nil {
+			return false, err
+		}
+		if block.SectorCount != part.EndingLBA-part.StartingLBA+1 {
+			return false, fmt.Errorf("GPT partition size does not match block map")
+		}
+		found = true
+		d.firstAPFSPartition = i
+		block.cache = newChunkCache(block.CacheBytes)
+	}
+	return found, nil
 }
 
 // ReadAt reads relative to the selected APFS partition.
@@ -1040,7 +1074,7 @@ func (d *DMG) ReadAt(buf []byte, off int64) (int, error) {
 	if err := d.validatePartition(b); err != nil {
 		return 0, err
 	}
-	cache := d.cache
+	cache := b.cache
 	if d.config.DisableCache {
 		cache = nil
 	}

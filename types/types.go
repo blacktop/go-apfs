@@ -3,6 +3,7 @@ package types
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 
 	"github.com/fatih/color"
 )
@@ -114,15 +115,34 @@ func (g gid_t) String() string {
 	}
 }
 
+// checksumRun is how many bytes CreateChecksum sums before it reduces: 2^14
+// words, the largest APFS block. The sums start below 2^32 and grow by at most
+// 2^32 and sum1 per word, so they stay below 2^32 * (1 + n(n+3)/2) < 2^60.
+const checksumRun = 4 << 14
+
+// CreateChecksum returns the Fletcher-64 checksum of an object block's data
+// after its checksum field. Bytes past the last whole 32-bit word are ignored.
 func CreateChecksum(data []byte) uint64 {
+	const modValue = uint64(math.MaxUint32)
 	var sum1, sum2 uint64
 
-	modValue := uint64(2<<31 - 1)
-
-	for i := range len(data) / 4 {
-		d := binary.LittleEndian.Uint32(data[i*4 : (i+1)*4])
-		sum1 = (sum1 + uint64(d)) % modValue
-		sum2 = (sum2 + sum1) % modValue
+	for len(data) >= 4 {
+		run := data[:min(len(data), checksumRun)&^3]
+		data = data[len(run):]
+		for ; len(run) >= 16; run = run[16:] {
+			a := uint64(binary.LittleEndian.Uint32(run))
+			b := uint64(binary.LittleEndian.Uint32(run[4:]))
+			c := uint64(binary.LittleEndian.Uint32(run[8:]))
+			d := uint64(binary.LittleEndian.Uint32(run[12:]))
+			sum2 += 4*(sum1+a) + 3*b + 2*c + d
+			sum1 += a + b + c + d
+		}
+		for ; len(run) >= 4; run = run[4:] {
+			sum1 += uint64(binary.LittleEndian.Uint32(run))
+			sum2 += sum1
+		}
+		sum1 %= modValue
+		sum2 %= modValue
 	}
 
 	check1 := modValue - ((sum1 + sum2) % modValue)

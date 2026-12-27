@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"slices"
@@ -482,7 +483,8 @@ func TestReaderSealedHashTypes(t *testing.T) {
 
 func TestReaderRejectsInvalidIntegrityMeta(t *testing.T) {
 	image := rangedFixtureWith("fixture.loctable", false, 0x107, nil)
-	if _, err := OpenReader(bytes.NewReader(image), int64(len(image))); !errContains(err, "unsupported APFS seal hash type") {
+	_, err := OpenReader(bytes.NewReader(image), int64(len(image)))
+	if !errors.Is(err, ErrUnsupported) || !errContains(err, "seal hash type 0x107") {
 		t.Fatalf("unsupported hash type: error = %v", err)
 	}
 
@@ -786,10 +788,12 @@ func TestReaderOpenFileErrors(t *testing.T) {
 		t.Fatal("opened an inode number with no inode record")
 	}
 	fork := &File{ReaderAt: bytes.NewReader(nil)}
-	if _, err := newCompressedFile(fork, 0, cmpRsrcLZVN); err == nil || errContains(err, "unsupported resource compression") {
+	if _, err := newCompressedFile(fork, 0, cmpRsrcLZVN); !errContains(err, "size 0") {
 		t.Fatalf("error = %v, want a size error", err)
 	}
-	if _, err := newCompressedFile(fork, 1, uint32(types.CMP_MAX)); !errContains(err, "unsupported resource compression") {
+	_, err := newCompressedFile(fork, 1, uint32(types.CMP_MAX))
+	method := fmt.Sprintf("resource compression type %d", types.CMP_MAX)
+	if !errors.Is(err, ErrUnsupported) || !errContains(err, method) {
 		t.Fatalf("error = %v, want an unsupported-method error", err)
 	}
 }
@@ -1047,17 +1051,18 @@ func FuzzParseReaderNode(f *testing.F) {
 		if err != nil {
 			return
 		}
-		if len(node.records) > readerMaxNodeRecords {
-			t.Fatalf("%d records in one node", len(node.records))
+		if node.count > readerMaxNodeRecords {
+			t.Fatalf("%d records in one node", node.count)
 		}
-		for _, rec := range node.records {
+		for i := range node.count {
+			rec := node.record(i)
 			if len(rec.key) < 8 {
 				t.Fatalf("record key of %d bytes", len(rec.key))
 			}
 			// The accessors every caller uses must not read out of bounds.
 			rec.object()
 			rec.kind()
-			rec.treeID(true)
+			rec.treeID(treeExtent)
 		}
 	})
 }

@@ -12,9 +12,11 @@ import (
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"math"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/blacktop/go-apfs/types"
 	"github.com/blacktop/lzfse-cgo"
@@ -31,6 +33,7 @@ const (
 	readerMaxDepth       = 32                          // B-tree levels
 	readerChunkSize      = 65536                       // decmpfs resource chunk
 	readerChunkCache     = 128                         // decoded chunks cached per compressed File
+	readerRunChunks      = 64                          // chunks decoded per source read (4 MiB)
 	readerMaxDecoded     = 64 << 20                    // inline or single-chunk decoded size
 	readerMaxCompressed  = 64 << 30                    // decoded size of a resource-compressed file
 	readerMaxLink        = 4096                        // symbolic link target
@@ -93,6 +96,7 @@ type Reader struct {
 	root        uint64
 	extentRoot  uint64
 	sealed      bool // the volume sets APFS_INCOMPAT_SEALED_VOLUME
+	encrypted   bool // the volume does not set APFS_FS_UNENCRYPTED
 	sealSum     func([]byte) []byte
 	sealSize    int
 	hashedNames bool // directory keys hold a name hash: the volume is case- or normalization-insensitive
@@ -100,14 +104,28 @@ type Reader struct {
 	cache       *lru.Cache[uint64, *readerBlock]
 }
 
-// readerBlock is a cached block. checksummed records whether its object
-// checksum verified, so a header-less node cached for a sealed tree is never
+// readerBlock is a cached block. headerless records whether it has the form of
+// a header-less node, and checksummed whether the object checksum of any other
+// block verified, so a header-less node cached for a sealed tree is never
 // handed to a caller that requires a checksum. sum is its digest using the
-// volume's hash algorithm once a sealed parent has asked for it.
+// volume's hash algorithm once a sealed parent has asked for it, and node its
+// validated B-tree node once a tree walk has.
 type readerBlock struct {
 	data        []byte
+	headerless  bool
 	checksummed bool
 	sum         []byte
+	node        *readerNode
+}
+
+func newReaderBlock(data []byte) *readerBlock {
+	headerless := [32]byte(data[:32]) == [32]byte{} && le.Uint16(data[32:])&nodeNoHeader != 0
+	return &readerBlock{
+		data:       data,
+		headerless: headerless,
+		// The zero checksum field of a header-less node never verifies.
+		checksummed: !headerless && types.VerifyChecksum(data),
+	}
 }
 
 type record struct{ key, value []byte }
@@ -115,18 +133,59 @@ type record struct{ key, value []byte }
 func (r record) object() uint64 { return le.Uint64(r.key) & types.OBJ_ID_MASK }
 func (r record) kind() uint64   { return le.Uint64(r.key) >> types.OBJ_TYPE_SHIFT }
 
+// nameHash is the hash in a hashed directory record's key of at least 12 bytes.
+func (r record) nameHash() uint32 { return le.Uint32(r.key[8:]) & types.J_DREC_HASH_MASK }
+
 // treeID is the object a record sorts under: the whole first key word in the
-// physical extent tree, the masked object ID in the file-system tree.
-func (r record) treeID(physical bool) uint64 {
-	if physical {
+// file-extent tree, the masked object ID in the file-system tree.
+func (r record) treeID(tree readerTree) uint64 {
+	if tree == treeExtent {
 		return le.Uint64(r.key)
 	}
 	return r.object()
 }
 
+// readerTree is the kind of a B-tree, which decides how its keys sort.
+type readerTree int
+
+const (
+	treeOmap       readerTree = iota // by object and transaction
+	treeFileSystem                   // by object, kind and, for hashed directory records, hash
+	treeExtent                       // by the whole first key word
+)
+
+// readerNode is a B-tree node whose record bounds parseReaderNode has checked,
+// so that record can slice them out of data without checking again.
 type readerNode struct {
-	flags, level uint16
-	records      []record
+	data              []byte
+	flags, level      uint16
+	count             int
+	table             int // offset of the table of contents
+	keyBase, valueEnd int
+	tree              readerTree // the order Reader.node has checked the keys for
+}
+
+// location returns the offset and size of record i's key, from keyBase, and of
+// its value, back from valueEnd.
+func (n *readerNode) location(i int) (ko, ks, vo, vs int) {
+	if n.flags&nodeFixedKV != 0 {
+		loc := n.data[n.table+i*4:]
+		vs = 16
+		if n.level > 0 {
+			vs = 8
+		}
+		return int(le.Uint16(loc)), 16, int(le.Uint16(loc[2:])), vs
+	}
+	loc := n.data[n.table+i*8:]
+	return int(le.Uint16(loc)), int(le.Uint16(loc[2:])),
+		int(le.Uint16(loc[4:])), int(le.Uint16(loc[6:]))
+}
+
+// record returns record i, whose slices alias the node's block.
+func (n *readerNode) record(i int) record {
+	ko, ks, vo, vs := n.location(i)
+	key, value := n.keyBase+ko, n.valueEnd-vo
+	return record{n.data[key : key+ks], n.data[value : value+vs]}
 }
 
 // Entry is a directory entry. ID is the inode number to pass to ReadDirID or
@@ -174,59 +233,144 @@ type File struct {
 // OpenReader opens the container held in the first size bytes of source, using
 // its most recent valid checkpoint; size may exceed the container, whose own
 // block count bounds every address. It returns an error unless the container
-// has 4 KiB blocks and exactly one volume.
+// has 4 KiB blocks and exactly one volume. The error wraps ErrUnsupported if
+// the image may be valid but is not one a Reader reads.
 func OpenReader(source io.ReaderAt, size int64) (*Reader, error) {
 	if size < readerBlockSize {
 		return nil, io.ErrUnexpectedEOF
 	}
 	cache, _ := lru.New[uint64, *readerBlock](readerBlockCache)
 	r := &Reader{source: source, size: size, cache: cache}
-	container, err := r.block(0)
+	first, err := r.superblock()
 	if err != nil {
 		return nil, err
 	}
-	if string(container[32:36]) != types.NX_MAGIC || le.Uint32(container[36:]) != readerBlockSize {
-		return nil, fmt.Errorf("unsupported APFS container")
-	}
-	count := uint64(le.Uint32(container[104:]))
-	base := le.Uint64(container[112:])
-	blocks := uint64(size / readerBlockSize)
-	if count > readerMaxCheckpoints || base > blocks || count > blocks-base {
-		return nil, fmt.Errorf("unsupported APFS checkpoint area")
-	}
-	latest := le.Uint64(container[16:])
-	candidate := make([]byte, readerBlockSize)
-	for i := range count {
-		if err := readFull(source, candidate, int64(base+i)*readerBlockSize); err != nil {
-			return nil, err
-		}
-		if xid := le.Uint64(candidate[16:]); string(candidate[32:36]) == types.NX_MAGIC && xid > latest && types.VerifyChecksum(candidate) {
-			container, latest = candidate, xid
-			candidate = make([]byte, readerBlockSize)
-		}
+	container, err := r.latestCheckpoint(first)
+	if err != nil {
+		return nil, err
 	}
 	// size may only be an upper bound, so the container's own block count
 	// bounds every later address.
+	blocks := uint64(size / readerBlockSize)
 	total := le.Uint64(container[40:])
 	if total == 0 || total > blocks {
 		return nil, fmt.Errorf("APFS container of %d blocks in an image of %d", total, blocks)
 	}
 	r.size = int64(total) * readerBlockSize
-	volumeOID := le.Uint64(container[184:])
+	volume, err := r.volume(container)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.openVolume(volume); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// superblock returns the container superblock in block 0.
+func (r *Reader) superblock() ([]byte, error) {
+	head := make([]byte, readerBlockSize)
+	if err := readFull(r.source, head, 0); err != nil {
+		return nil, err
+	}
+	if string(head[32:36]) != types.NX_MAGIC {
+		if signature := string(head[1024:1026]); signature == "H+" || signature == "HX" {
+			return nil, fmt.Errorf("%w: HFS+ volume", ErrUnsupported)
+		}
+		return nil, fmt.Errorf("no APFS container superblock")
+	}
+	if size := le.Uint32(head[36:]); size != readerBlockSize {
+		return nil, r.otherBlockSize(size)
+	}
+	if !types.VerifyChecksum(head) {
+		return nil, fmt.Errorf("APFS superblock checksum mismatch")
+	}
+	return head, nil
+}
+
+// otherBlockSize tells a container with larger blocks from one whose block
+// size is damaged: APFS block sizes are powers of two in a fixed range, and
+// the superblock's checksum covers one whole block.
+func (r *Reader) otherBlockSize(size uint32) error {
+	if size < types.NX_MINIMUM_BLOCK_SIZE || size > types.NX_MAXIMUM_BLOCK_SIZE ||
+		size&(size-1) != 0 {
+		return fmt.Errorf("invalid APFS block size %d", size)
+	}
+	if int64(size) > r.size {
+		return io.ErrUnexpectedEOF
+	}
+	block := make([]byte, size)
+	if err := readFull(r.source, block, 0); err != nil {
+		return err
+	}
+	if !types.VerifyChecksum(block) {
+		return fmt.Errorf("APFS superblock checksum mismatch")
+	}
+	return fmt.Errorf("%w: container with %d-byte blocks", ErrUnsupported, size)
+}
+
+// latestCheckpoint returns the valid superblock with the highest transaction
+// among first, the one in block 0, and the checkpoint descriptor area.
+func (r *Reader) latestCheckpoint(first []byte) ([]byte, error) {
+	count := uint64(le.Uint32(first[104:]))
+	base := le.Uint64(first[112:])
+	blocks := uint64(r.size / readerBlockSize)
+	// The count's top bit marks an area that is not contiguous.
+	if count > readerMaxCheckpoints {
+		return nil, fmt.Errorf("%w: checkpoint area of %#x blocks exceeds %d",
+			ErrUnsupported, count, readerMaxCheckpoints)
+	}
+	if base > blocks || count > blocks-base {
+		return nil, fmt.Errorf("APFS checkpoint area %d+%d outside an image of %d blocks",
+			base, count, blocks)
+	}
+	latest := first
+	candidate := make([]byte, readerBlockSize)
+	for i := range count {
+		if err := readFull(r.source, candidate, int64(base+i)*readerBlockSize); err != nil {
+			return nil, err
+		}
+		if newerCheckpoint(candidate, latest) {
+			latest, candidate = candidate, make([]byte, readerBlockSize)
+		}
+	}
+	return latest, nil
+}
+
+// newerCheckpoint reports whether candidate is a valid container superblock
+// of a later transaction than latest.
+func newerCheckpoint(candidate, latest []byte) bool {
+	return string(candidate[32:36]) == types.NX_MAGIC &&
+		le.Uint64(candidate[16:]) > le.Uint64(latest[16:]) &&
+		types.VerifyChecksum(candidate)
+}
+
+// onlyVolume returns the object ID of the container's only volume.
+func onlyVolume(container []byte) (uint64, error) {
+	oid := le.Uint64(container[184:])
 	volumes := 0
 	for i := range types.NX_MAX_FILE_SYSTEMS {
 		if le.Uint64(container[184+i*8:]) != 0 {
 			volumes++
 		}
 	}
-	if volumeOID == 0 || volumes != 1 {
-		return nil, fmt.Errorf("expected a single APFS volume, found %d", volumes)
+	if oid == 0 || volumes != 1 {
+		return 0, fmt.Errorf("%w: expected a single volume, found %d", ErrUnsupported, volumes)
 	}
-	cmap, err := r.block(le.Uint64(container[160:]))
+	return oid, nil
+}
+
+// volume returns the superblock of the container's only volume.
+func (r *Reader) volume(container []byte) ([]byte, error) {
+	oid, err := onlyVolume(container)
 	if err != nil {
 		return nil, err
 	}
-	address, err := r.mapping(le.Uint64(cmap[48:]), volumeOID, latest)
+	omap, err := r.block(le.Uint64(container[160:]))
+	if err != nil {
+		return nil, err
+	}
+	address, err := r.mapping(le.Uint64(omap[48:]), oid, le.Uint64(container[16:]))
 	if err != nil {
 		return nil, err
 	}
@@ -237,45 +381,57 @@ func OpenReader(source io.ReaderAt, size int64) (*Reader, error) {
 	if string(volume[32:36]) != types.APFS_MAGIC {
 		return nil, fmt.Errorf("invalid APFS volume")
 	}
+	return volume, nil
+}
+
+// openVolume sets the fields that describe the volume and locates its trees.
+func (r *Reader) openVolume(volume []byte) error {
 	omap, err := r.block(le.Uint64(volume[128:]))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	r.omap = le.Uint64(omap[48:])
 	r.transaction = le.Uint64(omap[16:])
 	r.rootOID = le.Uint64(volume[136:])
 	r.extentRoot = le.Uint64(volume[1032:])
+	flags := le.Uint64(volume[264:]) // apfs_fs_flags
+	r.encrypted = flags&uint64(types.APFS_FS_UNENCRYPTED) == 0
 	incompat := le.Uint64(volume[56:])
 	r.sealed = incompat&uint64(types.APFS_INCOMPAT_SEALED_VOLUME) != 0
 	r.sealSum, r.sealSize = sealHash(uint32(types.APFS_HASH_DEFAULT))
 	if r.sealed {
-		integrityOID := le.Uint64(volume[1024:]) // apfs_integrity_meta_oid
-		metaAddress, err := r.mapping(r.omap, integrityOID, r.transaction)
-		if err != nil {
-			return nil, fmt.Errorf("APFS integrity metadata mapping: %w", err)
-		}
-		meta, err := r.block(metaAddress)
-		if err != nil {
-			return nil, fmt.Errorf("APFS integrity metadata: %w", err)
-		}
-		if le.Uint32(meta[24:])&types.OBJECT_TYPE_MASK != uint32(types.OBJECT_TYPE_INTEGRITY_META) ||
-			le.Uint32(meta[32:]) < types.INTEGRITY_META_VERSION_1 {
-			return nil, fmt.Errorf("invalid APFS integrity metadata object")
-		}
-		hashType := le.Uint32(meta[40:]) // im_hash_type
-		r.sealSum, r.sealSize = sealHash(hashType)
-		if r.sealSum == nil {
-			return nil, fmt.Errorf("unsupported APFS seal hash type %#x", hashType)
+		// apfs_integrity_meta_oid
+		if err := r.openSeal(le.Uint64(volume[1024:])); err != nil {
+			return err
 		}
 	}
-
 	r.foldNames = incompat&uint64(types.APFS_INCOMPAT_CASE_INSENSITIVE) != 0
 	r.hashedNames = r.foldNames || incompat&uint64(types.APFS_INCOMPAT_NORMALIZATION_INSENSITIVE) != 0
 	r.root, err = r.mapping(r.omap, r.rootOID, r.transaction)
+	return err
+}
+
+// openSeal reads the hash algorithm out of a sealed volume's integrity
+// metadata.
+func (r *Reader) openSeal(integrityOID uint64) error {
+	address, err := r.mapping(r.omap, integrityOID, r.transaction)
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("APFS integrity metadata mapping: %w", err)
 	}
-	return r, nil
+	meta, err := r.block(address)
+	if err != nil {
+		return fmt.Errorf("APFS integrity metadata: %w", err)
+	}
+	if le.Uint32(meta[24:])&types.OBJECT_TYPE_MASK != uint32(types.OBJECT_TYPE_INTEGRITY_META) ||
+		le.Uint32(meta[32:]) < types.INTEGRITY_META_VERSION_1 {
+		return fmt.Errorf("invalid APFS integrity metadata object")
+	}
+	hashType := le.Uint32(meta[40:]) // im_hash_type
+	r.sealSum, r.sealSize = sealHash(hashType)
+	if r.sealSum == nil {
+		return fmt.Errorf("%w: seal hash type %#x", ErrUnsupported, hashType)
+	}
+	return nil
 }
 
 // sealHash returns the hash function and digest size for a sealed volume's
@@ -301,14 +457,17 @@ func sealHash(hashType uint32) (func([]byte) []byte, int) {
 // the end of its input to return io.EOF along with all the bytes, so only a
 // short read is an error.
 func readFull(source io.ReaderAt, p []byte, off int64) error {
+	_, err := readCount(source, p, off)
+	return err
+}
+
+// readCount is readFull for a caller that uses the bytes of a short read.
+func readCount(source io.ReaderAt, p []byte, off int64) (int, error) {
 	n, err := source.ReadAt(p, off)
 	if n == len(p) {
-		return nil
+		return n, nil
 	}
-	if err == nil {
-		err = io.ErrUnexpectedEOF
-	}
-	return err
+	return n, cmp.Or(err, io.ErrUnexpectedEOF)
 }
 
 // block returns the block at address, which must pass its object checksum.
@@ -323,7 +482,7 @@ func (r *Reader) block(address uint64) ([]byte, error) {
 // treeBlock returns a file-system or file-extent tree node. On a sealed volume
 // the node may be header-less instead of checksummed, and a non-empty hash
 // must match the digest for the volume's declared hash algorithm.
-func (r *Reader) treeBlock(address uint64, hash []byte) ([]byte, error) {
+func (r *Reader) treeBlock(address uint64, hash []byte) (*readerBlock, error) {
 	block, err := r.load(address, r.sealed)
 	if err != nil {
 		return nil, err
@@ -336,7 +495,7 @@ func (r *Reader) treeBlock(address uint64, hash []byte) ([]byte, error) {
 			return nil, fmt.Errorf("APFS child hash mismatch")
 		}
 	}
-	return block.data, nil
+	return block, nil
 }
 
 // load returns the block at address from the cache or the source. It must pass
@@ -352,12 +511,10 @@ func (r *Reader) load(address uint64, headerless bool) (*readerBlock, error) {
 		if err := readFull(r.source, data, int64(address)*readerBlockSize); err != nil {
 			return nil, err
 		}
-		block = &readerBlock{data: data, checksummed: types.VerifyChecksum(data)}
+		block = newReaderBlock(data)
 	}
-	if !block.checksummed {
-		if !headerless || [32]byte(block.data[:32]) != [32]byte{} || le.Uint16(block.data[32:])&nodeNoHeader == 0 {
-			return nil, fmt.Errorf("APFS block checksum mismatch at %#x", address)
-		}
+	if !block.checksummed && !(headerless && block.headerless) {
+		return nil, fmt.Errorf("APFS block checksum mismatch at %#x", address)
 	}
 	if !cached {
 		r.cache.Add(address, block)
@@ -365,111 +522,184 @@ func (r *Reader) load(address uint64, headerless bool) (*readerBlock, error) {
 	return block, nil
 }
 
-func parseReaderNode(data []byte) (readerNode, error) {
-	var node readerNode
-	if len(data) != readerBlockSize {
-		return node, fmt.Errorf("invalid APFS node size")
+// node returns the B-tree node in block, validating it and the order of its
+// keys on its first use as a node of that kind of tree.
+func (r *Reader) node(block *readerBlock, tree readerTree) (*readerNode, error) {
+	if block.node != nil && block.node.tree == tree {
+		return block.node, nil
 	}
-	node.flags = le.Uint16(data[32:])
-	node.level = le.Uint16(data[34:])
+	node, err := parseReaderNode(block.data)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.checkKeys(node, tree); err != nil {
+		return nil, err
+	}
+	node.tree = tree
+	block.node = node
+	return node, nil
+}
+
+// parseReaderNode validates a B-tree node's header and the bounds of its
+// records.
+func parseReaderNode(data []byte) (*readerNode, error) {
+	if len(data) != readerBlockSize {
+		return nil, fmt.Errorf("invalid APFS node size")
+	}
+	node := &readerNode{
+		data:     data,
+		flags:    le.Uint16(data[32:]),
+		level:    le.Uint16(data[34:]),
+		table:    56 + int(le.Uint16(data[40:])),
+		keyBase:  56 + int(le.Uint16(data[42:])),
+		valueEnd: readerBlockSize,
+	}
+	if node.flags&nodeRoot != 0 {
+		node.valueEnd -= 40
+	}
 	records := le.Uint32(data[36:])
 	if records > readerMaxNodeRecords {
-		return node, fmt.Errorf("invalid APFS node table")
+		return nil, fmt.Errorf("invalid APFS node table")
 	}
-	count := int(records)
-	tableOffset := int(le.Uint16(data[40:]))
-	tableSize := int(le.Uint16(data[42:]))
-	fixed := node.flags&nodeFixedKV != 0
-	stride := 8
-	if fixed {
-		stride = 4
+	node.count = int(records)
+	if err := node.checkHeader(); err != nil {
+		return nil, err
 	}
-	keyBase := 56 + tableSize
-	valueEnd := readerBlockSize
-	if node.flags&nodeRoot != 0 {
-		valueEnd -= 40
-	}
-	if (node.level == 0) != (node.flags&nodeLeaf != 0) {
-		return node, fmt.Errorf("APFS node level %d disagrees with its leaf flag", node.level)
-	}
-	if node.level > 0 && count == 0 {
-		return node, fmt.Errorf("empty APFS index node")
-	}
-	if node.level >= readerMaxDepth || tableOffset+count*stride > tableSize || keyBase > valueEnd {
-		return node, fmt.Errorf("invalid APFS node table")
-	}
-	node.records = make([]record, 0, count)
-	for i := range count {
-		loc := 56 + tableOffset + i*stride
-		ko := int(le.Uint16(data[loc:]))
-		var ks, vo, vs int
-		if fixed {
-			ks = 16
-			vo = int(le.Uint16(data[loc+2:]))
-			vs = 16
-			if node.level > 0 {
-				vs = 8
-			}
-		} else {
-			ks = int(le.Uint16(data[loc+2:]))
-			vo = int(le.Uint16(data[loc+4:]))
-			vs = int(le.Uint16(data[loc+6:]))
-		}
-		if ks < 8 || ko+ks > valueEnd-keyBase || vo > valueEnd-keyBase || vs > vo {
-			return node, fmt.Errorf("invalid APFS record bounds")
-		}
-		node.records = append(node.records, record{data[keyBase+ko : keyBase+ko+ks], data[valueEnd-vo : valueEnd-vo+vs]})
+	if err := node.checkRecords(); err != nil {
+		return nil, err
 	}
 	return node, nil
 }
 
+// checkHeader checks a node's level, and that its table of contents lies
+// before its keys.
+func (n *readerNode) checkHeader() error {
+	if (n.level == 0) != (n.flags&nodeLeaf != 0) {
+		return fmt.Errorf("APFS node level %d disagrees with its leaf flag", n.level)
+	}
+	if n.level > 0 && n.count == 0 {
+		return fmt.Errorf("empty APFS index node")
+	}
+	stride := 8
+	if n.flags&nodeFixedKV != 0 {
+		stride = 4
+	}
+	if n.level >= readerMaxDepth || n.table+n.count*stride > n.keyBase || n.keyBase > n.valueEnd {
+		return fmt.Errorf("invalid APFS node table")
+	}
+	return nil
+}
+
+// checkRecords checks that every key and value lies between the table of
+// contents and the end of the values.
+func (n *readerNode) checkRecords() error {
+	size := n.valueEnd - n.keyBase
+	for i := range n.count {
+		ko, ks, vo, vs := n.location(i)
+		if ks < 8 || ko+ks > size || vo > size || vs > vo {
+			return fmt.Errorf("invalid APFS record bounds")
+		}
+	}
+	return nil
+}
+
+// checkKeys checks that a node's records hold the fields that searches of its
+// tree read, and that their keys are in the order that searches rely on.
+func (r *Reader) checkKeys(node *readerNode, tree readerTree) error {
+	var previous record
+	for i := range node.count {
+		rec := node.record(i)
+		if err := r.checkRecordSize(rec, tree); err != nil {
+			return err
+		}
+		if i > 0 && r.compareKeys(previous, rec, tree) > 0 {
+			return fmt.Errorf("APFS node keys out of order")
+		}
+		previous = rec
+	}
+	return nil
+}
+
+// checkRecordSize checks that a key holds the fields that compareKeys reads. A
+// key without them has no place in the order, so it could hide keys around it.
+// An object map's value must also hold at least a child's address.
+func (r *Reader) checkRecordSize(rec record, tree readerTree) error {
+	if tree == treeOmap && (len(rec.key) < 16 || len(rec.value) < 8) {
+		return fmt.Errorf("short APFS mapping")
+	}
+	hashed := tree == treeFileSystem && r.hashedNames && rec.kind() == kindDirRec
+	if hashed && len(rec.key) < 12 {
+		return fmt.Errorf("short APFS directory record")
+	}
+	return nil
+}
+
+// compareKeys orders two keys of a tree as far as searches tell them apart.
+func (r *Reader) compareKeys(a, b record, tree readerTree) int {
+	switch tree {
+	case treeOmap:
+		return compareMapping(a.key, le.Uint64(b.key), le.Uint64(b.key[8:]))
+	case treeExtent:
+		return cmp.Compare(a.treeID(tree), b.treeID(tree))
+	}
+	if c := kindOrder(a, b.object(), b.kind()); c != 0 || !r.hashedNames || a.kind() != kindDirRec {
+		return c
+	}
+	return cmp.Compare(a.nameHash(), b.nameHash())
+}
+
+// compareMapping orders an object-map key against an object and transaction.
+func compareMapping(key []byte, object, transaction uint64) int {
+	return cmp.Or(cmp.Compare(le.Uint64(key), object), cmp.Compare(le.Uint64(key[8:]), transaction))
+}
+
 func (r *Reader) mapping(root, object, transaction uint64) (uint64, error) {
 	for range readerMaxDepth {
-		data, err := r.block(root)
+		block, err := r.load(root, false)
 		if err != nil {
 			return 0, err
 		}
-		node, err := parseReaderNode(data)
+		node, err := r.node(block, treeOmap)
 		if err != nil {
 			return 0, err
 		}
-		selected := -1
-		for i, rec := range node.records {
-			if len(rec.key) < 16 || len(rec.value) < 8 {
-				return 0, fmt.Errorf("short APFS mapping")
-			}
-			oid, xid := le.Uint64(rec.key), le.Uint64(rec.key[8:])
-			if oid > object || (oid == object && xid > transaction) {
-				break
-			}
-			selected = i
-		}
-		if selected < 0 {
+		// The mapping, or the child that holds it, is the last one at or
+		// before the object and transaction.
+		after := sort.Search(node.count, func(i int) bool {
+			return compareMapping(node.record(i).key, object, transaction) > 0
+		})
+		if after == 0 {
 			return 0, fmt.Errorf("missing APFS mapping %#x", object)
 		}
-		rec := node.records[selected]
+		rec := node.record(after - 1)
 		if node.level == 0 {
-			if len(rec.value) < 16 || le.Uint64(rec.key) != object || le.Uint32(rec.value)&uint32(types.OMAP_VAL_DELETED) != 0 {
-				return 0, fmt.Errorf("deleted or missing APFS mapping")
-			}
-			return le.Uint64(rec.value[8:]), nil
+			return mappedAddress(rec, object)
 		}
 		root = le.Uint64(rec.value)
 	}
 	return 0, fmt.Errorf("APFS map depth exceeded")
 }
 
-func (r *Reader) records(object uint64, physical bool) ([]record, error) {
-	root := r.root
-	if physical {
-		root = r.extentRoot
+// mappedAddress returns the block address in an object map's leaf record.
+func mappedAddress(rec record, object uint64) (uint64, error) {
+	if len(rec.value) < 16 || le.Uint64(rec.key) != object ||
+		le.Uint32(rec.value)&uint32(types.OMAP_VAL_DELETED) != 0 {
+		return 0, fmt.Errorf("deleted or missing APFS mapping")
 	}
-	return r.collect(nil, root, objectMatch(object, physical), physical, map[uint64]bool{}, 0, nil)
+	if le.Uint32(rec.value)&uint32(types.OMAP_VAL_ENCRYPTED) != 0 {
+		return 0, fmt.Errorf("%w in APFS object %#x", ErrEncrypted, object)
+	}
+	return le.Uint64(rec.value[8:]), nil
 }
 
-// objectMatch orders a key against the records of object for collect.
-func objectMatch(object uint64, physical bool) func(record) int {
-	return func(rec record) int { return cmp.Compare(rec.treeID(physical), object) }
+func (r *Reader) records(object uint64, physical bool) ([]record, error) {
+	root, tree := r.root, treeFileSystem
+	if physical {
+		root, tree = r.extentRoot, treeExtent
+	}
+	return r.collect(root, tree, func(rec record) int {
+		return cmp.Compare(rec.treeID(tree), object)
+	})
 }
 
 // kindOrder orders a file-system key against the records of object of one
@@ -478,75 +708,108 @@ func kindOrder(rec record, object, kind uint64) int {
 	return cmp.Or(cmp.Compare(rec.object(), object), cmp.Compare(rec.kind(), kind))
 }
 
-// collect appends the records under the node at address for which match
-// returns 0 to result. match orders a key against the wanted range: negative
-// if the key sorts before it, positive if after. It is the one descent for
-// both the file-system tree and the file-extent tree; physical selects the
-// extent tree's direct child addresses. A range with no records yields none,
-// without an error.
-func (r *Reader) collect(result []record, address uint64, match func(record) int, physical bool, visited map[uint64]bool, depth int, hash []byte) ([]record, error) {
-	if depth >= readerMaxDepth || len(visited) >= readerMaxNodes || visited[address] {
-		return nil, fmt.Errorf("APFS tree cycle or traversal limit")
-	}
-	visited[address] = true
-	data, err := r.treeBlock(address, hash)
-	if err != nil {
+// treeWalk is one descent of a file-system or file-extent tree.
+type treeWalk struct {
+	reader  *Reader
+	tree    readerTree
+	match   func(record) int
+	visited map[uint64]bool
+	result  []record
+}
+
+// collect returns the records of the tree at root for which match returns 0.
+// match orders a key against the wanted range: negative if the key sorts
+// before it, positive if after. A range with no records yields none, without
+// an error.
+func (r *Reader) collect(root uint64, tree readerTree, match func(record) int) ([]record, error) {
+	walk := treeWalk{reader: r, tree: tree, match: match, visited: map[uint64]bool{}}
+	if err := walk.descend(root, nil, 0); err != nil {
 		return nil, err
 	}
-	node, err := parseReaderNode(data)
+	return walk.result, nil
+}
+
+// descend adds the matching records under the node at address, which must have
+// the digest hash if that is not empty.
+func (w *treeWalk) descend(address uint64, hash []byte, depth int) error {
+	node, err := w.enter(address, hash, depth)
 	if err != nil {
-		return nil, err
+		return err
 	}
+	first := sort.Search(node.count, func(i int) bool { return w.match(node.record(i)) >= 0 })
 	if node.level == 0 {
-		for _, rec := range node.records {
-			if match(rec) == 0 {
-				result = append(result, rec)
-			}
-		}
-		if len(result) > readerMaxRecords {
-			return nil, fmt.Errorf("APFS tree range exceeds the record limit")
-		}
-		return result, nil
+		return w.addLeaf(node, first)
 	}
-	// An index record's key is the first key of its child, so child i may
-	// hold the range unless its key sorts after the range or the next key
-	// sorts before it.
-	order := match(node.records[0])
-	for i, rec := range node.records {
-		if order > 0 {
+	// An index record's key is the first key of its child, so the child before
+	// the first key in or past the range may hold the start of the range.
+	for i := max(first-1, 0); i < node.count; i++ {
+		rec := node.record(i)
+		if w.match(rec) > 0 {
 			break
 		}
-		next := 1 // past the range, as if a key followed the last
-		if i+1 < len(node.records) {
-			next = match(node.records[i+1])
-		}
-		if order = next; next < 0 {
-			continue
-		}
-		if len(rec.value) < 8 {
-			return nil, fmt.Errorf("short APFS child")
-		}
-		child := le.Uint64(rec.value)
-		var childHash []byte
-		if !physical {
-			if node.flags&nodeHashed != 0 {
-				if len(rec.value) < 8+r.sealSize || child > ^uint64(0)-r.rootOID {
-					return nil, fmt.Errorf("invalid sealed child")
-				}
-				child += r.rootOID
-				childHash = rec.value[8 : 8+r.sealSize]
-			}
-			child, err = r.mapping(r.omap, child, r.transaction)
-			if err != nil {
-				return nil, err
-			}
-		}
-		result, err = r.collect(result, child, match, physical, visited, depth+1, childHash)
+		child, childHash, err := w.child(node, rec)
 		if err != nil {
-			return nil, err
+			return err
+		}
+		if err := w.descend(child, childHash, depth+1); err != nil {
+			return err
 		}
 	}
-	return result, nil
+	return nil
+}
+
+// enter returns the node at address, once per walk.
+func (w *treeWalk) enter(address uint64, hash []byte, depth int) (*readerNode, error) {
+	if depth >= readerMaxDepth || w.visited[address] {
+		return nil, fmt.Errorf("APFS tree cycle")
+	}
+	if len(w.visited) >= readerMaxNodes {
+		return nil, fmt.Errorf("%w: tree range exceeds %d nodes", ErrUnsupported, readerMaxNodes)
+	}
+	w.visited[address] = true
+	block, err := w.reader.treeBlock(address, hash)
+	if err != nil {
+		return nil, err
+	}
+	return w.reader.node(block, w.tree)
+}
+
+// addLeaf adds the matching records of a leaf, starting at record first.
+func (w *treeWalk) addLeaf(node *readerNode, first int) error {
+	for i := first; i < node.count; i++ {
+		rec := node.record(i)
+		if w.match(rec) != 0 {
+			break
+		}
+		w.result = append(w.result, rec)
+	}
+	if len(w.result) > readerMaxRecords {
+		return fmt.Errorf("%w: tree range exceeds %d records", ErrUnsupported, readerMaxRecords)
+	}
+	return nil
+}
+
+// child returns the address of the child that an index record refers to, and
+// the digest a sealed parent holds for it. The extent tree refers to children
+// by address, the file-system tree by object.
+func (w *treeWalk) child(node *readerNode, rec record) (address uint64, hash []byte, err error) {
+	if len(rec.value) < 8 {
+		return 0, nil, fmt.Errorf("short APFS child")
+	}
+	child := le.Uint64(rec.value)
+	if w.tree == treeExtent {
+		return child, nil, nil
+	}
+	r := w.reader
+	if node.flags&nodeHashed != 0 {
+		if len(rec.value) < 8+r.sealSize || child > ^uint64(0)-r.rootOID {
+			return 0, nil, fmt.Errorf("invalid sealed child")
+		}
+		child += r.rootOID
+		hash = rec.value[8 : 8+r.sealSize]
+	}
+	address, err = r.mapping(r.omap, child, r.transaction)
+	return address, hash, err
 }
 
 // scanDirRecords validates every entry among a directory's records and passes
@@ -631,15 +894,15 @@ func asciiLower(c byte) byte {
 func (r *Reader) dirRecords(dir uint64, name string) ([]record, error) {
 	hash, hashed := dirNameHash(name, r.foldNames)
 	hashed = hashed && r.hashedNames
-	// A hashed directory record sorts next by hash and name. A record of dir
-	// too short to hold a hash matches, so that scanDirRecords reports it.
+	// A hashed directory record sorts next by hash and name. Reader.node has
+	// checked that its key holds a hash.
 	match := func(rec record) int {
-		if c := kindOrder(rec, dir, kindDirRec); c != 0 || !hashed || len(rec.key) < 12 {
+		if c := kindOrder(rec, dir, kindDirRec); c != 0 || !hashed {
 			return c
 		}
-		return cmp.Compare(le.Uint32(rec.key[8:])&types.J_DREC_HASH_MASK, hash)
+		return cmp.Compare(rec.nameHash(), hash)
 	}
-	return r.collect(nil, r.root, match, false, map[uint64]bool{}, 0, nil)
+	return r.collect(r.root, treeFileSystem, match)
 }
 
 // ReadDirID returns the entries of the directory with inode number id, sorted
@@ -737,7 +1000,7 @@ func recordsInfo(id uint64, records []record) (Info, error) {
 // records, however many leaves a large directory or file spans.
 func (r *Reader) StatID(id uint64) (Info, error) {
 	match := func(rec record) int { return kindOrder(rec, id, kindInode) }
-	records, err := r.collect(nil, r.root, match, false, map[uint64]bool{}, 0, nil)
+	records, err := r.collect(r.root, treeFileSystem, match)
 	if err != nil {
 		return Info{}, err
 	}
@@ -785,15 +1048,27 @@ func (r *Reader) ReadDirInfoID(id uint64) (Info, []EntryInfo, error) {
 	return dir, children, nil
 }
 
+// readerExtent maps length bytes of a file at logical to the block physical. A
+// physical block of 0, which always holds a container superblock, is a hole.
 type readerExtent struct{ logical, physical, length uint64 }
 
 // parseExtent decodes a file-extent record; the file-system tree and the
-// physical extent tree share this layout.
-func parseExtent(rec record) (readerExtent, error) {
+// physical extent tree share this layout, up to the encryption key or tweak
+// that ends the former's value.
+func (r *Reader) parseExtent(rec record) (readerExtent, error) {
 	if len(rec.key) < 16 || len(rec.value) < 16 {
 		return readerExtent{}, io.ErrUnexpectedEOF
 	}
-	return readerExtent{le.Uint64(rec.key[8:]), le.Uint64(rec.value[8:]), le.Uint64(rec.value) & types.J_FILE_EXTENT_LEN_MASK}, nil
+	extent := readerExtent{
+		logical:  le.Uint64(rec.key[8:]),
+		physical: le.Uint64(rec.value[8:]),
+		length:   le.Uint64(rec.value) & types.J_FILE_EXTENT_LEN_MASK,
+	}
+	if r.encrypted && extent.physical != 0 &&
+		len(rec.value) >= 24 && le.Uint64(rec.value[16:]) != 0 {
+		return readerExtent{}, fmt.Errorf("%w in APFS file extent", ErrEncrypted)
+	}
+	return extent, nil
 }
 
 func (r *Reader) extents(id uint64) ([]readerExtent, error) {
@@ -807,7 +1082,7 @@ func (r *Reader) extents(id uint64) ([]readerExtent, error) {
 		if !physical && rec.kind() != kindFileExtent {
 			continue
 		}
-		extent, err := parseExtent(rec)
+		extent, err := r.parseExtent(rec)
 		if err != nil {
 			return nil, err
 		}
@@ -819,16 +1094,38 @@ func (r *Reader) extents(id uint64) ([]readerExtent, error) {
 func (r *Reader) extentFile(extents []readerExtent, size uint64) (*File, error) {
 	slices.SortFunc(extents, func(a, b readerExtent) int { return cmp.Compare(a.logical, b.logical) })
 	position := uint64(0)
+	sparse := false
 	for _, e := range extents {
-		if e.logical != position || e.length == 0 || e.physical > uint64(r.size/readerBlockSize) || e.length > uint64(r.size)-e.physical*readerBlockSize || e.length > ^uint64(0)-position {
-			return nil, fmt.Errorf("invalid or sparse APFS extent")
+		if err := r.checkExtent(e, position); err != nil {
+			return nil, err
 		}
+		sparse = sparse || e.physical == 0
 		position += e.length
 	}
-	if size > position || size > uint64(r.size) {
+	// Only a file with holes can be larger than its container.
+	limit := uint64(r.size)
+	if sparse {
+		limit = math.MaxInt64
+	}
+	if size > min(position, limit) {
 		return nil, fmt.Errorf("incomplete APFS extents")
 	}
 	return &File{ReaderAt: &extentReader{r.source, extents, int64(size)}, Size: int64(size)}, nil
+}
+
+// checkExtent checks that an extent continues its file at position, and that
+// it is a hole or lies in the container.
+func (r *Reader) checkExtent(e readerExtent, position uint64) error {
+	if e.logical != position || e.length == 0 || e.length > ^uint64(0)-position {
+		return fmt.Errorf("invalid APFS extent %d+%d at offset %d",
+			e.logical, e.length, position)
+	}
+	if e.physical > uint64(r.size/readerBlockSize) ||
+		(e.physical != 0 && e.length > uint64(r.size)-e.physical*readerBlockSize) {
+		return fmt.Errorf("APFS extent of %d bytes at block %#x outside image",
+			e.length, e.physical)
+	}
+	return nil
 }
 
 // extentReader reads a file through extents that extentFile has sorted and
@@ -849,31 +1146,35 @@ func (r *extentReader) ReadAt(p []byte, off int64) (int, error) {
 	if off >= r.size {
 		return 0, io.EOF
 	}
-	want := min(int64(len(p)), r.size-off)
-	var n int64
+	want := p[:min(int64(len(p)), r.size-off)]
+	n := 0
 	first := sort.Search(len(r.extents), func(i int) bool {
 		return r.extents[i].logical+r.extents[i].length > uint64(off)
 	})
 	for _, e := range r.extents[first:] {
-		if n == want {
+		if n == len(want) {
 			break
 		}
-		within := uint64(off) - e.logical
-		length := int64(min(uint64(want-n), e.length-within))
-		count, err := r.source.ReadAt(p[n:n+length], int64(e.physical*readerBlockSize+within))
-		n += int64(count)
-		off += int64(count)
-		if int64(count) < length {
-			if err == nil {
-				err = io.ErrUnexpectedEOF
-			}
-			return int(n), err
+		count, err := r.readExtent(want[n:], e, uint64(off)+uint64(n)-e.logical)
+		n += count
+		if err != nil {
+			return n, err
 		}
 	}
-	if n < int64(len(p)) {
-		return int(n), io.EOF
+	if n < len(p) {
+		return n, io.EOF
 	}
-	return int(n), nil
+	return n, nil
+}
+
+// readExtent reads from the offset within into an extent, up to its end.
+func (r *extentReader) readExtent(p []byte, e readerExtent, within uint64) (int, error) {
+	p = p[:min(uint64(len(p)), e.length-within)]
+	if e.physical == 0 {
+		clear(p)
+		return len(p), nil
+	}
+	return readCount(r.source, p, int64(e.physical*readerBlockSize+within))
 }
 
 // xattr is the payload of an extended-attribute record. Its flags say whether
@@ -924,7 +1225,8 @@ func (r *Reader) xattrValue(x *xattr, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	if stream.Size > limit {
-		return nil, fmt.Errorf("APFS extended attribute exceeds limit")
+		return nil, fmt.Errorf("%w: extended attribute of %d bytes exceeds %d",
+			ErrUnsupported, stream.Size, limit)
 	}
 	value := make([]byte, stream.Size)
 	if err := readFull(stream, value, 0); err != nil {
@@ -1022,83 +1324,107 @@ func fileMode(raw uint16) fs.FileMode {
 	return mode
 }
 
-// OpenFileID opens the file with inode number id. It supports plain files and
-// decmpfs-compressed files (zlib, LZVN, LZFSE, LZBITMAP and uncompressed inline;
-// zlib, LZVN, LZFSE and LZBITMAP in the resource fork), and rejects sparse files. An
-// id without an inode record is an error.
+// fileRecords holds the records of an object that its contents depend on.
+type fileRecords struct {
+	inode                 []byte
+	compression, resource *xattr
+	extents               []readerExtent
+}
+
+func (r *Reader) fileRecords(records []record) (fileRecords, error) {
+	var file fileRecords
+	for _, rec := range records {
+		switch rec.kind() {
+		case kindInode:
+			file.inode = rec.value
+		case kindXattr:
+			if err := file.addXattr(rec); err != nil {
+				return file, err
+			}
+		case kindFileExtent:
+			extent, err := r.parseExtent(rec)
+			if err != nil {
+				return file, err
+			}
+			file.extents = append(file.extents, extent)
+		}
+	}
+	return file, nil
+}
+
+func (f *fileRecords) addXattr(rec record) error {
+	name, value, err := parseXattr(rec)
+	if err != nil {
+		return err
+	}
+	switch name {
+	case types.XATTR_DECMPFS_EA_NAME:
+		f.compression = value
+	case types.XATTR_RESOURCEFORK_EA_NAME:
+		f.resource = value
+	}
+	return nil
+}
+
+// OpenFileID opens the file with inode number id. It supports plain files,
+// whose holes read as zeros, and decmpfs-compressed files (zlib, LZVN, LZFSE,
+// LZBITMAP and uncompressed inline; zlib, LZVN, LZFSE and LZBITMAP in the
+// resource fork). The error wraps ErrUnsupported for any other compression, and
+// ErrEncrypted for encrypted data. An id without an inode record is an error.
 func (r *Reader) OpenFileID(id uint64) (*File, error) {
 	records, err := r.records(id, false)
 	if err != nil {
 		return nil, err
 	}
-	var inode []byte
-	var compression, resource *xattr
-	var extents []readerExtent
-	for _, rec := range records {
-		switch rec.kind() {
-		case kindInode:
-			inode = rec.value
-		case kindXattr:
-			name, value, err := parseXattr(rec)
-			if err != nil {
-				return nil, err
-			}
-			switch name {
-			case types.XATTR_DECMPFS_EA_NAME:
-				compression = value
-			case types.XATTR_RESOURCEFORK_EA_NAME:
-				resource = value
-			}
-		case kindFileExtent:
-			extent, err := parseExtent(rec)
-			if err != nil {
-				return nil, err
-			}
-			extents = append(extents, extent)
-		}
+	parts, err := r.fileRecords(records)
+	if err != nil {
+		return nil, err
 	}
-	info, err := inodeInfo(inode)
+	info, err := inodeInfo(parts.inode)
 	if err != nil {
 		return nil, err
 	}
 	var file *File
-	if compression != nil {
-		// A stream-stored header carries an inline payload too large to embed.
-		header, err := r.xattrValue(compression, 16+1+readerMaxDecoded)
-		if err != nil {
-			return nil, err
-		}
-		file, err = r.openCompressed(header, resource)
-		if err != nil {
-			return nil, err
-		}
+	if parts.compression != nil {
+		file, err = r.openCompressed(parts.compression, parts.resource)
 	} else {
-		size, err := dstreamSize(inode)
-		if err != nil {
-			return nil, err
-		}
-		// Extents are keyed by the data stream's private ID. The records found
-		// under the inode number are that stream's only when the two are equal.
-		if private := le.Uint64(inode[8:]); size == 0 {
-			extents = nil
-		} else if private != id || (len(extents) == 0 && r.extentRoot != 0) {
-			extents, err = r.extents(private)
-			if err != nil {
-				return nil, err
-			}
-		}
-		file, err = r.extentFile(extents, size)
-		if err != nil {
-			return nil, err
-		}
+		file, err = r.openPlain(id, parts)
+	}
+	if err != nil {
+		return nil, err
 	}
 	file.Info = info
 	return file, nil
 }
 
+// openPlain opens the data stream of an uncompressed file.
+func (r *Reader) openPlain(id uint64, parts fileRecords) (*File, error) {
+	size, err := dstreamSize(parts.inode)
+	if err != nil {
+		return nil, err
+	}
+	extents := parts.extents
+	// Extents are keyed by the data stream's private ID. The records found
+	// under the inode number are that stream's only when the two are equal.
+	if private := le.Uint64(parts.inode[8:]); size == 0 {
+		extents = nil
+	} else if private != id || (len(extents) == 0 && r.extentRoot != 0) {
+		extents, err = r.extents(private)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return r.extentFile(extents, size)
+}
+
 // openCompressed opens a decmpfs file whose payload is either inline in the
 // header attribute or chunked in the resource fork.
-func (r *Reader) openCompressed(header []byte, resource *xattr) (*File, error) {
+func (r *Reader) openCompressed(compression, resource *xattr) (*File, error) {
+	// A stream-stored header carries an inline payload too large to embed.
+	header, err := r.xattrValue(compression, 16+1+readerMaxDecoded)
+	if err != nil {
+		return nil, err
+	}
 	if len(header) < 16 || le.Uint32(header) != decmpfsMagic {
 		return nil, fmt.Errorf("invalid decmpfs header")
 	}
@@ -1111,23 +1437,32 @@ func (r *Reader) openCompressed(header []byte, resource *xattr) (*File, error) {
 			return nil, err
 		}
 		return &File{ReaderAt: bytes.NewReader(data), Size: int64(len(data))}, nil
+	case cmpRsrcZlib, cmpRsrcLZVN, cmpRsrcLZFSE, cmpRsrcLZBitmap:
+		fork, err := r.resourceFork(resource)
+		if err != nil {
+			return nil, err
+		}
+		return newCompressedFile(fork, size, method)
+	default:
+		return nil, fmt.Errorf("%w: compression type %d", ErrUnsupported, method)
 	}
-	if resource != nil && resource.flags&xattrStream == 0 {
-		return nil, fmt.Errorf("embedded resource fork unsupported")
-	}
-	if resource == nil || len(resource.data) < 48 {
+}
+
+// resourceFork opens the resource fork of a compressed file.
+func (r *Reader) resourceFork(resource *xattr) (*File, error) {
+	if resource == nil {
 		return nil, fmt.Errorf("missing APFS resource stream")
 	}
-	fork, err := r.streamFile(resource)
-	if err != nil {
-		return nil, err
+	if resource.flags&xattrStream == 0 {
+		return nil, fmt.Errorf("%w: embedded resource fork", ErrUnsupported)
 	}
-	return newCompressedFile(fork, size, method)
+	return r.streamFile(resource)
 }
 
 func decodeInline(data []byte, size uint64, method uint32) ([]byte, error) {
 	if size > readerMaxDecoded {
-		return nil, fmt.Errorf("inline APFS file exceeds limit")
+		return nil, fmt.Errorf("%w: inline file of %d bytes exceeds %d",
+			ErrUnsupported, size, readerMaxDecoded)
 	}
 	// The codec attribute methods hold one block in the resource-chunk format.
 	switch method {
@@ -1137,90 +1472,150 @@ func decodeInline(data []byte, size uint64, method uint32) ([]byte, error) {
 		return decodeReaderBlock(data, int(size), cmpRsrcLZFSE)
 	case cmpAttrLZBitmap:
 		return decodeReaderBlock(data, int(size), cmpRsrcLZBitmap)
+	case cmpAttrZlib, cmpAttrUncompressed:
+		result, err := inlinePayload(data, int64(size), method)
+		if err == nil && uint64(len(result)) != size {
+			return nil, fmt.Errorf("inline decoded size mismatch")
+		}
+		return result, err
+	default:
+		return nil, fmt.Errorf("%w: inline compression type %d", ErrUnsupported, method)
 	}
+}
+
+// inlinePayload decodes an uncompressed or zlib attribute, up to at most one
+// byte more than size.
+func inlinePayload(data []byte, size int64, method uint32) ([]byte, error) {
 	if len(data) == 0 {
 		return nil, io.ErrUnexpectedEOF
 	}
-	var result []byte
-	switch {
-	case method == cmpAttrUncompressed, method == cmpAttrZlib && data[0]&15 == 15:
-		result = bytes.Clone(data[1:])
-	case method == cmpAttrZlib:
-		zr, err := zlib.NewReader(bytes.NewReader(data))
-		if err != nil {
-			return nil, err
-		}
-		defer zr.Close()
-		result, err = io.ReadAll(io.LimitReader(zr, int64(size)+1))
-		if err != nil {
-			return nil, err
-		}
-	default:
-		return nil, fmt.Errorf("unsupported inline compression %d", method)
+	if method == cmpAttrUncompressed || storedBlock(data[0], cmpRsrcZlib) {
+		return bytes.Clone(data[1:]), nil
 	}
-	if uint64(len(result)) != size {
-		return nil, fmt.Errorf("inline decoded size mismatch")
+	zr, err := zlib.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
 	}
-	return result, nil
+	defer zr.Close()
+	// The buffer grows with the output instead of trusting size.
+	return io.ReadAll(io.LimitReader(zr, size+1))
 }
 
-// decodeReaderBlock decodes one resource-format block, which is either stored
-// behind a one-byte marker or compressed with the method's codec.
+// decodeReaderBlock decodes one resource-format block of size decoded bytes.
 func decodeReaderBlock(data []byte, size int, method uint32) ([]byte, error) {
 	if len(data) == 0 || size < 0 || size > readerMaxDecoded {
 		return nil, fmt.Errorf("invalid APFS compressed block")
 	}
+	result := make([]byte, size, size+1)
+	if err := decodeBlockInto(result, data, method); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// decodeBlockInto fills dst with one resource-format block, which is not empty
+// and is either stored behind a one-byte marker or compressed with the
+// method's codec. A block that does not decode to exactly len(dst) bytes is an
+// error. If dst has spare capacity, the byte after it may be overwritten.
+func decodeBlockInto(dst, data []byte, method uint32) error {
+	if storedBlock(data[0], method) {
+		if len(data)-1 != len(dst) {
+			return fmt.Errorf("APFS decoded size mismatch")
+		}
+		copy(dst, data[1:])
+		return nil
+	}
 	switch method {
 	case cmpRsrcZlib:
-		return decodeInline(data, uint64(size), cmpAttrZlib)
+		return inflateInto(dst, data)
 	case cmpRsrcLZVN:
-		if data[0] == 6 {
-			return storedBlock(data, size)
-		}
-		result := make([]byte, size+1)
-		if n := lzfse.DecodeLZVNBuffer(data, result); n != uint(size) {
-			return nil, fmt.Errorf("LZVN size mismatch")
-		}
-		return result[:size], nil
+		return decodeProbed(dst, data, func(src, out []byte) int {
+			return int(lzfse.DecodeLZVNBuffer(src, out))
+		})
 	case cmpRsrcLZFSE:
-		if data[0] != 0x62 {
-			return storedBlock(data, size)
-		}
-		result := make([]byte, size+1)
-		if n := lzfse.DecodeBufferInto(data, result); n != size {
-			return nil, fmt.Errorf("LZFSE size mismatch")
-		}
-		return result[:size], nil
+		return decodeProbed(dst, data, decodeLZFSE)
 	case cmpRsrcLZBitmap:
-		if data[0] == 0xff {
-			return storedBlock(data, size)
-		}
-		result := make([]byte, size)
-		status, n := lzfse.LzBitMapDecompressLen(data, result)
-		if status != 0 {
-			return nil, fmt.Errorf("LZBITMAP status %d", status)
-		}
-		if n != size {
-			return nil, fmt.Errorf("LZBITMAP size mismatch")
-		}
-		return result, nil
+		return decodeLZBitmap(dst, data)
 	default:
-		return nil, fmt.Errorf("unsupported APFS resource compression %d", method)
+		return fmt.Errorf("%w: resource compression type %d", ErrUnsupported, method)
 	}
 }
 
-// storedBlock returns the payload of an uncompressed block, minus its marker.
-func storedBlock(data []byte, size int) ([]byte, error) {
-	if len(data)-1 != size {
-		return nil, fmt.Errorf("APFS decoded size mismatch")
+func decodeLZBitmap(dst, data []byte) error {
+	status, n := lzfse.LzBitMapDecompressLen(data, dst)
+	if status != 0 || n != len(dst) {
+		return fmt.Errorf("LZBITMAP status %d, decoded %d of %d bytes", status, n, len(dst))
 	}
-	return bytes.Clone(data[1:]), nil
+	return nil
+}
+
+// storedBlock reports whether a block's first byte marks it as uncompressed.
+func storedBlock(marker byte, method uint32) bool {
+	switch method {
+	case cmpRsrcZlib:
+		return marker&15 == 15
+	case cmpRsrcLZVN:
+		return marker == 6
+	case cmpRsrcLZFSE:
+		return marker != 0x62
+	case cmpRsrcLZBitmap:
+		return marker == 0xff
+	default:
+		return false
+	}
+}
+
+// inflateInto fills dst with a zlib stream, reading on to its end so that its
+// checksum is verified.
+func inflateInto(dst, data []byte) error {
+	zr, err := zlib.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+	if _, err := io.ReadFull(zr, dst); err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF // io.EOF would tell ReadAt's caller that the file ends here
+		}
+		return fmt.Errorf("zlib block of %d bytes: %w", len(dst), err)
+	}
+	var extra [1]byte
+	if n, err := io.ReadFull(zr, extra[:]); n != 0 {
+		return fmt.Errorf("zlib block exceeds %d bytes", len(dst))
+	} else if err != io.EOF {
+		return err
+	}
+	return nil
+}
+
+// decodeProbed fills dst with a codec that stops without an error at the end
+// of its output, offering it one byte more to detect a longer block.
+func decodeProbed(dst, data []byte, decode func(src, out []byte) int) error {
+	out := slices.Grow(dst, 1)[:len(dst)+1]
+	if n := decode(data, out); n != len(dst) {
+		return fmt.Errorf("APFS block decoded to %d bytes, want %d", n, len(dst))
+	}
+	copy(dst, out) // only needed if dst had no spare capacity
+	return nil
+}
+
+var lzfseScratch = sync.Pool{New: func() any {
+	scratch := make([]byte, lzfse.DecodeScratchSize())
+	return &scratch
+}}
+
+func decodeLZFSE(src, out []byte) int {
+	scratch := lzfseScratch.Get().(*[]byte)
+	defer lzfseScratch.Put(scratch)
+	return lzfse.DecodeBufferWithScratch(src, out, *scratch)
 }
 
 type resourceChunk struct {
 	offset int64 // from the start of the fork
 	length uint32
 }
+
+func (c resourceChunk) end() int64 { return c.offset + int64(c.length) }
 
 type compressedReader struct {
 	source *File
@@ -1232,7 +1627,8 @@ type compressedReader struct {
 
 func newCompressedFile(source *File, size uint64, method uint32) (*File, error) {
 	if size == 0 || size > readerMaxCompressed {
-		return nil, fmt.Errorf("resource-compressed size %d out of range", size)
+		return nil, fmt.Errorf("%w: resource-compressed size %d is not in 1 to %d",
+			ErrUnsupported, size, readerMaxCompressed)
 	}
 	// readerMaxCompressed bounds the table at 2^20 chunks.
 	count := (size + readerChunkSize - 1) / readerChunkSize
@@ -1244,7 +1640,7 @@ func newCompressedFile(source *File, size uint64, method uint32) (*File, error) 
 	case cmpRsrcLZVN, cmpRsrcLZFSE, cmpRsrcLZBitmap:
 		chunks, err = resourceChunks(source, count)
 	default:
-		return nil, fmt.Errorf("unsupported resource compression %d", method)
+		return nil, fmt.Errorf("%w: resource compression type %d", ErrUnsupported, method)
 	}
 	if err != nil {
 		return nil, err
@@ -1319,18 +1715,113 @@ func (r *compressedReader) ReadAt(p []byte, off int64) (int, error) {
 	}
 	n := 0
 	for n < len(p) && off < r.size {
-		data, err := r.chunk(int(off / readerChunkSize))
+		count, err := r.readChunks(p[n:], off)
+		n += count
+		off += int64(count)
 		if err != nil {
 			return n, err
 		}
-		count := copy(p[n:], data[off%readerChunkSize:])
-		n += count
-		off += int64(count)
 	}
 	if n < len(p) {
 		return n, io.EOF
 	}
 	return n, nil
+}
+
+// readChunks reads either a run of whole chunks or the rest of the chunk that
+// holds off, as far as p has room.
+func (r *compressedReader) readChunks(p []byte, off int64) (int, error) {
+	index, within := int(off/readerChunkSize), int(off%readerChunkSize)
+	if within == 0 {
+		// A single chunk goes through the cache, for repeated small reads.
+		if run := r.wholeRun(index, len(p)); run > 1 {
+			return r.decodeRun(p, index, run)
+		}
+	}
+	data, err := r.chunk(index)
+	if err != nil {
+		return 0, err
+	}
+	return copy(p, data[within:]), nil
+}
+
+// chunkSize returns the decoded size of the chunk at index.
+func (r *compressedReader) chunkSize(index int) int {
+	return int(min(readerChunkSize, r.size-int64(index)*readerChunkSize))
+}
+
+// wholeRun counts the chunks from index on that one source read can cover and
+// that fit whole in room bytes, stopping at one that is already decoded.
+func (r *compressedReader) wholeRun(index, room int) int {
+	run := 0
+	for run < readerRunChunks && index+run < len(r.chunks) {
+		next := index + run
+		size := r.chunkSize(next)
+		if size > room || r.cache.Contains(next) {
+			break
+		}
+		if run > 0 && r.chunks[next].offset != r.chunks[next-1].end() {
+			break
+		}
+		room -= size
+		run++
+	}
+	return run
+}
+
+var encodedRuns = sync.Pool{New: func() any { return new([]byte) }}
+
+// decodeRun decodes run chunks from index on into p with one source read. An
+// error leaves the chunks before it decoded and counted.
+func (r *compressedReader) decodeRun(p []byte, index, run int) (int, error) {
+	chunks := r.chunks[index : index+run]
+	start := chunks[0].offset
+	size := int(chunks[run-1].end() - start)
+	buffer := encodedRuns.Get().(*[]byte)
+	defer encodedRuns.Put(buffer)
+	encoded := slices.Grow((*buffer)[:0], size)[:size]
+	*buffer = encoded
+	got, readErr := readCount(r.source, encoded, start)
+	n := 0
+	for i, chunk := range chunks {
+		begin, end := int(chunk.offset-start), int(chunk.end()-start)
+		if end > got {
+			return n, readErr
+		}
+		// The spare byte, if p has one, belongs to the next chunk to decode.
+		next := n + r.chunkSize(index+i)
+		dst := p[n:next:min(next+1, len(p))]
+		if err := decodeToCaller(dst, encoded[begin:end], r.method); err != nil {
+			return n, err
+		}
+		n = next
+	}
+	return n, nil
+}
+
+var decodedChunks = sync.Pool{New: func() any {
+	chunk := make([]byte, readerChunkSize+1)
+	return &chunk
+}}
+
+// decodeToCaller is decodeBlockInto for a dst of at most one chunk that belongs
+// to the caller of ReadAt. The LZVN and LZBITMAP decoders take an untyped
+// pointer, for which cgo checks the whole object around dst and panics if that
+// holds a Go pointer, as a struct with a buffer in it may. They decode into a
+// buffer of our own instead.
+func decodeToCaller(dst, data []byte, method uint32) error {
+	untyped := method == cmpRsrcLZVN || method == cmpRsrcLZBitmap
+	if !untyped || storedBlock(data[0], method) {
+		return decodeBlockInto(dst, data, method)
+	}
+	buffer := decodedChunks.Get().(*[]byte)
+	defer decodedChunks.Put(buffer)
+	decoded := (*buffer)[:len(dst)]
+	if err := decodeBlockInto(decoded, data, method); err != nil {
+		return err
+	}
+	copy(dst, decoded)
+	return nil
 }
 
 // chunk returns the decoded chunk at index, decoding and caching it on a miss.
@@ -1343,8 +1834,7 @@ func (r *compressedReader) chunk(index int) ([]byte, error) {
 	if err := readFull(r.source, encoded, chunk.offset); err != nil {
 		return nil, err
 	}
-	size := min(int64(readerChunkSize), r.size-int64(index)*readerChunkSize)
-	data, err := decodeReaderBlock(encoded, int(size), r.method)
+	data, err := decodeReaderBlock(encoded, r.chunkSize(index), r.method)
 	if err != nil {
 		return nil, err
 	}
