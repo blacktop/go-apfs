@@ -25,6 +25,8 @@ type dirFixture struct {
 	// splitBefore starts a new leaf at each of these names, so that a range
 	// of equal hashes can span two leaves.
 	splitBefore map[string]bool
+	// rootXattrs are extended-attribute records added to the root directory.
+	rootXattrs []testRecord
 }
 
 const (
@@ -87,6 +89,9 @@ func (f dirFixture) build() []byte {
 	}
 	root = append(root, drec{name: "sub", id: dirFixtureSub, kind: uint16(types.DT_DIR)})
 	leaves := []rec{inode(types.ROOT_DIR_INO_NUM)}
+	for _, x := range f.rootXattrs {
+		leaves = append(leaves, rec{testRecord: x})
+	}
 	leaves = append(leaves, dirrecs(types.ROOT_DIR_INO_NUM, root)...)
 	leaves = append(leaves, inode(dirFixtureSub))
 	leaves = append(leaves, dirrecs(dirFixtureSub, []drec{{name: "inner", id: 10, kind: uint16(types.DT_REG)}})...)

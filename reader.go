@@ -1191,12 +1191,29 @@ func parseXattr(rec record) (string, *xattr, error) {
 		return "", nil, io.ErrUnexpectedEOF
 	}
 	length := int(le.Uint16(rec.key[8:]))
-	size := int(le.Uint16(rec.value[2:]))
-	if length > len(rec.key)-10 || size > len(rec.value)-4 {
+	if length > len(rec.key)-10 {
 		return "", nil, io.ErrUnexpectedEOF
 	}
+	flags := le.Uint16(rec.value)
+	data := rec.value[4:]
+	switch flags & (xattrEmbedded | xattrStream) {
+	case xattrEmbedded:
+		size := int(le.Uint16(rec.value[2:]))
+		if size > len(data) {
+			return "", nil, io.ErrUnexpectedEOF
+		}
+		data = data[:size]
+	case xattrStream:
+		// APFS ignores xdata_len for stream-backed attributes; the payload is a
+		// 48-byte j_xattr_dstream_t.
+		if len(data) < 48 {
+			return "", nil, io.ErrUnexpectedEOF
+		}
+	default:
+		return "", nil, fmt.Errorf("invalid APFS extended attribute flags %#x", flags)
+	}
 	name := strings.TrimSuffix(string(rec.key[10:10+length]), "\x00")
-	return name, &xattr{le.Uint16(rec.value), rec.value[4 : 4+size]}, nil
+	return name, &xattr{flags, data}, nil
 }
 
 // streamFile opens the data stream that a stream-stored extended attribute
@@ -1215,20 +1232,28 @@ func (r *Reader) streamFile(x *xattr) (*File, error) {
 // xattrValue returns an extended attribute's value of at most limit bytes,
 // reading it from its data stream when it is not embedded in the record. The
 // value is the caller's own: an embedded one is copied out of the cached block.
-func (r *Reader) xattrValue(x *xattr, limit int64) ([]byte, error) {
-	if x.flags&xattrEmbedded != 0 {
+func (r *Reader) xattrValue(x *xattr, limit uint64) ([]byte, error) {
+	switch x.flags & (xattrEmbedded | xattrStream) {
+	case xattrEmbedded:
+		if uint64(len(x.data)) > limit {
+			return nil, fmt.Errorf("%w: extended attribute of %d bytes exceeds %d",
+				ErrUnsupported, len(x.data), limit)
+		}
 		return bytes.Clone(x.data), nil
+	case xattrStream:
+	default:
+		return nil, fmt.Errorf("invalid APFS extended attribute flags %#x", x.flags)
 	}
-	if x.flags&xattrStream == 0 {
-		return nil, fmt.Errorf("APFS extended attribute has no data")
+	if len(x.data) < 48 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	if size := le.Uint64(x.data[8:]); size > limit {
+		return nil, fmt.Errorf("%w: extended attribute of %d bytes exceeds %d",
+			ErrUnsupported, size, limit)
 	}
 	stream, err := r.streamFile(x)
 	if err != nil {
 		return nil, err
-	}
-	if stream.Size > limit {
-		return nil, fmt.Errorf("%w: extended attribute of %d bytes exceeds %d",
-			ErrUnsupported, stream.Size, limit)
 	}
 	value := make([]byte, stream.Size)
 	if err := readFull(stream, value, 0); err != nil {
@@ -1484,10 +1509,14 @@ func (r *Reader) resourceFork(resource *xattr) (*File, error) {
 	if resource == nil {
 		return nil, fmt.Errorf("missing APFS resource stream")
 	}
-	if resource.flags&xattrStream == 0 {
+	switch resource.flags & (xattrEmbedded | xattrStream) {
+	case xattrStream:
+		return r.streamFile(resource)
+	case xattrEmbedded:
 		return nil, fmt.Errorf("%w: embedded resource fork", ErrUnsupported)
+	default:
+		return nil, fmt.Errorf("invalid APFS extended attribute flags %#x", resource.flags)
 	}
-	return r.streamFile(resource)
 }
 
 func decodeInline(data []byte, size uint64, method uint32) ([]byte, error) {
