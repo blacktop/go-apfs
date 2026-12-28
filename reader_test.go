@@ -386,6 +386,7 @@ func rangedFixtureWith(first string, owned bool, hashType uint32, sum func([]byt
 		xattr(4, types.XATTR_SYMLINK_EA_NAME, xattrEmbedded, []byte("fixture.loctable\x00")),
 		inode(5, 0, uint16(types.REG)|0644),
 		xattr(5, types.XATTR_DECMPFS_EA_NAME, xattrStream, u64s(6, uint64(len(cmpHeader)), 0, 0, 0, 0)),
+		xattr(3, "com.example.empty", xattrEmbedded, nil),
 	}
 	if owned {
 		own(leaf[3], 0, 80)
@@ -442,6 +443,12 @@ func TestReaderSealedVolume(t *testing.T) {
 	}
 	if _, err := fs.Readlink(entries[0].ID); err == nil {
 		t.Fatal("read a link target from a regular file")
+	}
+	if value, ok, err := fs.Xattr(entries[1].ID, types.XATTR_SYMLINK_EA_NAME); err != nil || !ok || string(bytes.TrimSuffix(value, []byte{0})) != entries[0].Name {
+		t.Fatal(value, ok, err)
+	}
+	if value, ok, err := fs.Xattr(entries[0].ID, "com.apple.rootless"); err != nil || ok || value != nil {
+		t.Fatal("an attribute the file does not have:", value, ok, err)
 	}
 	if file, data := readTestFile(t, fs, entries[2].ID); data != "hello" || file.Mode != 0644 {
 		t.Fatal(data, file.Mode)

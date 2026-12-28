@@ -37,6 +37,7 @@ const (
 	readerMaxDecoded     = 64 << 20                    // inline or single-chunk decoded size
 	readerMaxCompressed  = 64 << 30                    // decoded size of a resource-compressed file
 	readerMaxLink        = 4096                        // symbolic link target
+	readerMaxXattr       = 1 << 20                     // extended attribute returned by Xattr
 
 	// decmpfsMagic is the decmpfs FourCC "cmpf", stored on disk as the bytes
 	// "fpmc" and read here as a little-endian uint32.
@@ -1212,10 +1213,11 @@ func (r *Reader) streamFile(x *xattr) (*File, error) {
 }
 
 // xattrValue returns an extended attribute's value of at most limit bytes,
-// reading it from its data stream when it is not embedded in the record.
+// reading it from its data stream when it is not embedded in the record. The
+// value is the caller's own: an embedded one is copied out of the cached block.
 func (r *Reader) xattrValue(x *xattr, limit int64) ([]byte, error) {
 	if x.flags&xattrEmbedded != 0 {
-		return x.data, nil
+		return bytes.Clone(x.data), nil
 	}
 	if x.flags&xattrStream == 0 {
 		return nil, fmt.Errorf("APFS extended attribute has no data")
@@ -1233,6 +1235,35 @@ func (r *Reader) xattrValue(x *xattr, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	return value, nil
+}
+
+// Xattr returns the value of the extended attribute name of the inode with
+// number id, and whether the inode has one of that name. An id with no extended
+// attributes, including one that does not exist, yields false and no error. The
+// error wraps ErrUnsupported for a value of more than 1 MiB. It seeks to the
+// extended-attribute records alone, without reading the rest of the object's
+// records. The caller may modify the value.
+func (r *Reader) Xattr(id uint64, name string) ([]byte, bool, error) {
+	match := func(rec record) int { return kindOrder(rec, id, kindXattr) }
+	records, err := r.collect(r.root, treeFileSystem, match)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, rec := range records {
+		got, x, err := parseXattr(rec)
+		if err != nil {
+			return nil, false, err
+		}
+		if got != name {
+			continue
+		}
+		value, err := r.xattrValue(x, readerMaxXattr)
+		if err != nil {
+			return nil, false, err
+		}
+		return value, true, nil
+	}
+	return nil, false, nil
 }
 
 // Readlink returns the target of the symbolic link with inode number id.

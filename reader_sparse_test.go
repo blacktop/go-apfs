@@ -32,18 +32,24 @@ func sparseFixture(size uint64, extents ...[2]uint64) []byte {
 	return image
 }
 
-// setFixtureSize changes the size of an inode of the sealed fixture and
-// updates the hash its parent node holds. It reads the layout writeTestNode
-// writes, not Reader's node type, so that this file also builds on older code.
+// setFixtureSize changes the size of an inode of the sealed fixture.
 func setFixtureSize(image []byte, id, size uint64) {
+	setFixtureValue(image, id, kindInode, 84, size)
+}
+
+// setFixtureValue stores v at offset in the value of each record of the sealed
+// fixture with that object and kind, and updates the hash its parent node
+// holds. It reads the layout writeTestNode writes, not Reader's node type, so
+// that this file also builds on older code.
+func setFixtureValue(image []byte, id, kind uint64, offset int, v uint64) {
 	leaf := testBlock(image, 7)
-	key := le.Uint64(testKey(id, kindInode, 8))
+	key := le.Uint64(testKey(id, kind, 8))
 	keys := 56 + int(le.Uint16(leaf[42:]))
 	for i := range int(le.Uint32(leaf[36:])) {
 		entry := leaf[56+i*8:]
 		if le.Uint64(leaf[keys+int(le.Uint16(entry)):]) == key {
 			value := readerBlockSize - int(le.Uint16(entry[4:]))
-			le.PutUint64(leaf[value+84:], size)
+			le.PutUint64(leaf[value+offset:], v)
 		}
 	}
 	digest, _ := sealHash(uint32(types.APFS_HASH_SHA256))
