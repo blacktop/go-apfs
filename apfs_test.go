@@ -409,3 +409,70 @@ func TestCatAndCopyReadEveryExtent(t *testing.T) {
 		t.Fatalf("copied file = %q, error = %v, want %q", data, err, copyTestData)
 	}
 }
+
+func TestMalformedDecmpfsXattrs(t *testing.T) {
+	compressed := copyTestInode(20, "file")
+	val := compressed.Val.(types.JInodeVal)
+	val.InternalFlags |= types.INODE_HAS_UNCOMPRESSED_SIZE
+	compressed.Val = val
+	stream := func(name string) types.NodeEntry {
+		xattr := copyTestLink(20, "")
+		xattr.Key = types.JXattrKeyT{Name: name}
+		xattr.Val = types.JXattrValT{Flags: types.XATTR_DATA_STREAM, Data: types.JXattrDstreamT{}}
+		return xattr
+	}
+	for _, tt := range []struct {
+		name   string
+		record types.NodeEntry
+		want   string
+	}{
+		{"compressed file without a header", compressed, "decmpfs header"},
+		{"header in a stream", stream(types.XATTR_DECMPFS_EA_NAME), "xattr is not embedded"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fs := copyTestFS(copyTestEntry(10, 20, "file", false), tt.record)
+			for command, err := range map[string]error{
+				"Cat": fs.Cat("/source/file"), "Copy": fs.Copy("/source", t.TempDir()),
+			} {
+				if err == nil || !strings.Contains(err.Error(), tt.want) {
+					t.Errorf("%s error = %v, want %q", command, err, tt.want)
+				}
+			}
+		})
+	}
+}
+
+func TestCopyRejectsDirectoryCycles(t *testing.T) {
+	for name, records := range map[string][]types.NodeEntry{
+		"self":           {copyTestEntry(10, 10, "a", true)},
+		"nested self":    {copyTestEntry(10, 20, "a", true), copyTestEntry(20, 20, "b", true)},
+		"back to source": {copyTestEntry(10, 20, "a", true), copyTestEntry(20, 10, "b", true)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := copyTestFS(records...).Copy("/source", t.TempDir())
+			if err == nil || !strings.Contains(err.Error(), "contains itself: cyclic tree") {
+				t.Fatalf("Copy error = %v, want a cycle error", err)
+			}
+		})
+	}
+}
+
+func TestCopySharedAndDeepDirectories(t *testing.T) {
+	records := append(copyTestFile(30, 40, "file"),
+		copyTestEntry(10, 20, "a", true), copyTestEntry(10, 21, "b", true),
+		copyTestEntry(20, 30, "shared", true), copyTestEntry(21, 30, "shared", true),
+		copyTestEntry(10, 100, "d", true))
+	const depth = 100
+	for i := range uint64(depth) {
+		records = append(records, copyTestEntry(100+i, 101+i, "d", true))
+	}
+	dest := t.TempDir()
+	if err := copyTestFS(records...).Copy("/source", dest); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a/shared/file", "b/shared/file", strings.Repeat("d/", depth+1)} {
+		if _, err := os.Stat(filepath.Join(dest, name)); err != nil {
+			t.Error(err)
+		}
+	}
+}

@@ -3,12 +3,22 @@ package hfsplus
 // reference: https://developer.apple.com/library/archive/technotes/tn/tn1150.html
 
 import (
+	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
+	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
-	"slices"
+	"strings"
+)
+
+const (
+	nodeDescriptorSize = 14
+	minNodeSize        = 512   // TN1150: node sizes are powers of two in this range
+	maxNodeSize        = 32768 // TN1150
 )
 
 // HFSPlus represents a mounted HFS+ filesystem
@@ -81,39 +91,35 @@ func (fs *HFSPlus) Files() ([]*FileRecord, error) {
 	allFiles := make(map[CatalogNodeID][]*FileRecord)
 	allFolders := make(map[CatalogNodeID][]*FolderRecord)
 
-	if err := fs.collectAllRecords(fs.catalogBTree.Root, allFiles, allFolders); err != nil {
-		return nil, fmt.Errorf("failed to collect records: %v", err)
+	fs.collectAllRecords(fs.catalogBTree.Root, allFiles, allFolders)
+
+	walk := catalogWalk{
+		fs:      fs,
+		files:   allFiles,
+		folders: allFolders,
+		visited: map[CatalogNodeID]struct{}{HFSRootFolderID: {}},
+	}
+	if err := walk.addFolder(HFSRootFolderID, ""); err != nil {
+		return nil, fmt.Errorf("failed to build file list: %w", err)
 	}
 
-	// Build folder paths
-	folderPaths := make(map[CatalogNodeID]string)
-	folderPaths[HFSRootFolderID] = ""
-
-	if err := fs.buildFolderPaths(HFSRootFolderID, "", allFolders, folderPaths); err != nil {
-		return nil, fmt.Errorf("failed to build folder paths: %v", err)
-	}
-
-	// Build final file list with paths
-	var files []*FileRecord
-	if err := fs.buildFileList(HFSRootFolderID, allFiles, allFolders, folderPaths, &files); err != nil {
-		return nil, fmt.Errorf("failed to build file list: %v", err)
-	}
-
-	return files, nil
+	return walk.found, nil
 }
 
 // collectAllRecords traverses the B-tree once and collects all file and folder records
-func (fs *HFSPlus) collectAllRecords(node *BTNode, allFiles map[CatalogNodeID][]*FileRecord, allFolders map[CatalogNodeID][]*FolderRecord) error {
+func (fs *HFSPlus) collectAllRecords(
+	node *BTNode,
+	allFiles map[CatalogNodeID][]*FileRecord,
+	allFolders map[CatalogNodeID][]*FolderRecord,
+) {
 	switch node.Descriptor.Kind {
 	case BTIndexNodeKind:
 		// Index children were already read and stored in Child during mount
-		// (readBTreeNodeAtOffset populates CatalogRecord.Child). Reuse them
+		// (readRecord populates CatalogRecord.Child). Reuse them
 		// instead of re-reading every node from disk.
 		for _, record := range node.Records {
 			if catalogRecord, ok := record.(*CatalogRecord); ok {
-				if err := fs.collectAllRecords(&catalogRecord.Child, allFiles, allFolders); err != nil {
-					return err
-				}
+				fs.collectAllRecords(&catalogRecord.Child, allFiles, allFolders)
 			}
 		}
 
@@ -130,208 +136,274 @@ func (fs *HFSPlus) collectAllRecords(node *BTNode, allFiles map[CatalogNodeID][]
 			}
 		}
 	}
-
-	return nil
 }
 
-// buildFolderPaths recursively builds full paths for all folders
-func (fs *HFSPlus) buildFolderPaths(folderID CatalogNodeID, currentPath string, allFolders map[CatalogNodeID][]*FolderRecord, folderPaths map[CatalogNodeID]string) error {
-	folders := allFolders[folderID]
-	for _, folder := range folders {
-		folderName := folder.Key.NodeName.String()
-		var newPath string
-		if currentPath == "" {
-			newPath = "/" + folderName
-		} else {
-			newPath = filepath.Join(currentPath, folderName)
-		}
-		subFolderID := folder.FolderInfo.FolderID
-		folderPaths[subFolderID] = newPath
+// catalogWalk lists the files below a folder and gives each its full path.
+type catalogWalk struct {
+	fs      *HFSPlus
+	files   map[CatalogNodeID][]*FileRecord
+	folders map[CatalogNodeID][]*FolderRecord
+	visited map[CatalogNodeID]struct{}
+	found   []*FileRecord
+}
 
-		// Recursively build paths for subfolders
-		if err := fs.buildFolderPaths(subFolderID, newPath, allFolders, folderPaths); err != nil {
+// addFolder adds the files of a folder, then those of its subfolders. A folder
+// ID belongs to one catalog record, so meeting one again is a cycle or damage.
+func (w *catalogWalk) addFolder(folderID CatalogNodeID, folderPath string) error {
+	if err := w.addFiles(folderID, folderPath); err != nil {
+		return err
+	}
+	for _, folder := range w.folders[folderID] {
+		subFolderID := folder.FolderInfo.FolderID
+		name, err := pathComponent(&folder.Key.NodeName)
+		if err != nil {
+			return fmt.Errorf("folder %d in folder %d: %w", subFolderID, folderID, err)
+		}
+		if _, seen := w.visited[subFolderID]; seen {
+			return fmt.Errorf("folder %d in folder %d was already visited: cyclic or repeated folder ID",
+				subFolderID, folderID)
+		}
+		w.visited[subFolderID] = struct{}{}
+		if err := w.addFolder(subFolderID, folderPath+"/"+name); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// buildFileList recursively builds the final file list with full paths
-func (fs *HFSPlus) buildFileList(folderID CatalogNodeID, allFiles map[CatalogNodeID][]*FileRecord, allFolders map[CatalogNodeID][]*FolderRecord, folderPaths map[CatalogNodeID]string, files *[]*FileRecord) error {
-	currentPath := folderPaths[folderID]
-
-	// Add all files in this folder
-	for _, file := range allFiles[folderID] {
-		fileName := file.Key.NodeName.String()
-		var filePath string
-		if currentPath == "" {
-			filePath = "/" + fileName
-		} else {
-			filePath = filepath.Join(currentPath, fileName)
+func (w *catalogWalk) addFiles(folderID CatalogNodeID, folderPath string) error {
+	for _, file := range w.files[folderID] {
+		name, err := pathComponent(&file.Key.NodeName)
+		if err != nil {
+			return fmt.Errorf("file %d in folder %d: %w", file.FileInfo.FileID, folderID, err)
 		}
-		file.path = filePath
-		file.r = &fs.device
-		file.blkSize = fs.volumeHdr.BlockSize
-		*files = append(*files, file)
+		file.path = folderPath + "/" + name
+		file.r = &w.fs.device
+		file.blkSize = w.fs.volumeHdr.BlockSize
+		w.found = append(w.found, file)
 	}
-
-	// Recursively process subfolders
-	for _, folder := range allFolders[folderID] {
-		subFolderID := folder.FolderInfo.FolderID
-		if err := fs.buildFileList(subFolderID, allFiles, allFolders, folderPaths, files); err != nil {
-			return err
-		}
-	}
-
 	return nil
+}
+
+// posixName maps the characters HFS+ allows in names but POSIX does not, the way
+// macOS does: a '/' on disk is a ':' in a path, and a NUL shows as U+2400.
+var posixName = strings.NewReplacer("/", ":", "\x00", "\u2400")
+
+// pathComponent returns a catalog name as one path component that is safe on this
+// host. Windows, for one, gives '\\' and ':' a meaning in paths.
+func pathComponent(node *UniStr255) (string, error) {
+	name := posixName.Replace(node.String())
+	if name == "." || !filepath.IsLocal(name) || strings.ContainsRune(name, filepath.Separator) {
+		return "", fmt.Errorf("unsafe catalog name %q", name)
+	}
+	return name, nil
+}
+
+// forkReader reads a fork through the extents its descriptor holds.
+type forkReader struct {
+	device    io.ReaderAt
+	blockSize int64
+	extents   ExtentRecord
+}
+
+// ReadAt implements io.ReaderAt with offsets relative to the start of the fork.
+func (f *forkReader) ReadAt(p []byte, off int64) (int, error) {
+	var n int
+	for _, extent := range f.extents {
+		size := int64(extent.BlockCount) * f.blockSize
+		if off >= size {
+			off -= size
+			continue
+		}
+		want := min(int64(len(p)-n), size-off)
+		start := int64(extent.StartBlock) * f.blockSize
+		if start > math.MaxInt64-size {
+			return n, fmt.Errorf("fork extent at block %d overflows the volume", extent.StartBlock)
+		}
+		read, err := f.device.ReadAt(p[n:n+int(want)], start+off)
+		n += read
+		// A full read can still carry an error. Only EOF is harmless then.
+		if int64(read) < want || err != nil && !errors.Is(err, io.EOF) {
+			return n, err
+		}
+		if n == len(p) {
+			return n, nil
+		}
+		off = 0
+	}
+	return n, fmt.Errorf("fork offset is past its last mapped extent: %w", io.ErrUnexpectedEOF)
+}
+
+// btreeReader reads the nodes of one B-tree, each at most once.
+type btreeReader struct {
+	fork      io.ReaderAt
+	nodeSize  int
+	nodeCount uint64
+	visited   map[uint32]struct{}
 }
 
 // readBTree reads an HFS+ B-tree from the fork data following TN1150.
-func (fs *HFSPlus) readBTree(forkData ForkData) (btree *BTree, err error) {
-	// The B-tree fork begins at the first extent.
-	headerOffset := int64(forkData.Extents[0].StartBlock) * int64(fs.volumeHdr.BlockSize)
-
-	btree = &BTree{}
-	sr := io.NewSectionReader(fs.device, headerOffset, 1>>64-1)
-	if err := binary.Read(sr, binary.BigEndian, &btree.BTHeaderNode.Descriptor); err != nil {
-		return nil, fmt.Errorf("failed to read header node descriptor: %v", err)
+func (fs *HFSPlus) readBTree(forkData ForkData) (*BTree, error) {
+	if bits.OnesCount32(fs.volumeHdr.BlockSize) != 1 { // TN1150
+		return nil, fmt.Errorf("invalid volume block size %d: not a power of two",
+			fs.volumeHdr.BlockSize)
 	}
-	if btree.BTHeaderNode.Descriptor.Kind != BTHeaderNodeKind {
-		return nil, fmt.Errorf("invalid header node kind: %s", btree.BTHeaderNode.Descriptor.Kind)
+	fork := &forkReader{
+		device:    fs.device,
+		blockSize: int64(fs.volumeHdr.BlockSize),
+		extents:   forkData.Extents,
 	}
-	if err := binary.Read(sr, binary.BigEndian, &btree.BTHeaderNode.Header); err != nil {
-		return nil, fmt.Errorf("failed to read header record: %v", err)
-	}
-	if err := binary.Read(sr, binary.BigEndian, &btree.BTHeaderNode.UserDataRecord); err != nil {
-		return nil, fmt.Errorf("failed to read user data record: %v", err)
-	}
-	btree.BTHeaderNode.Map = make([]uint8, btree.BTHeaderNode.Header.NodeSize-256)
-	if err := binary.Read(sr, binary.BigEndian, &btree.BTHeaderNode.Map); err != nil {
-		return nil, fmt.Errorf("failed to read map: %v", err)
-	}
-	if err := binary.Read(sr, binary.BigEndian, &btree.BTHeaderNode.Offsets); err != nil {
-		return nil, fmt.Errorf("failed to read offsets: %v", err)
+	btree := &BTree{}
+	if err := btree.read(io.NewSectionReader(fork, 0, maxNodeSize)); err != nil {
+		return nil, err
 	}
 
-	// Calculate the absolute offset to the root node:
-	rootOffset := headerOffset + int64(btree.BTHeaderNode.Header.RootNode)*int64(btree.BTHeaderNode.Header.NodeSize)
-	btree.Root, err = fs.readBTreeNodeAtOffset(rootOffset, int(btree.BTHeaderNode.Header.NodeSize), forkData)
+	nodeSize := btree.Header.NodeSize
+	reader := &btreeReader{
+		fork:      fork,
+		nodeSize:  int(nodeSize),
+		nodeCount: forkData.LogicalSize / uint64(nodeSize),
+		visited:   make(map[uint32]struct{}),
+	}
+	// Node heights fit in a byte, so every root is below this parent height.
+	root, err := reader.readNode(btree.Header.RootNode, 1<<8)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read root node: %v", err)
+		return nil, fmt.Errorf("failed to read root node: %w", err)
 	}
+	btree.Root = root
 
 	return btree, nil
 }
 
-func (fs *HFSPlus) getNodeOffset(link uint32, nodeSize int, forkData ForkData) int64 {
-	localBlock := int64(nodeSize) * int64(link) / int64(fs.volumeHdr.BlockSize)
-	driveBlock := int64(0) // Find the extent containing this block
-	for _, extent := range forkData.Extents {
-		if localBlock < int64(extent.BlockCount) {
-			driveBlock = int64(extent.StartBlock) + localBlock
-			break
-		}
-		localBlock -= int64(extent.BlockCount)
+// read parses the header node, which is node 0 of the tree.
+func (hdr *BTHeaderNode) read(r io.Reader) error {
+	if err := binary.Read(r, binary.BigEndian, &hdr.Descriptor); err != nil {
+		return fmt.Errorf("failed to read header node descriptor: %w", err)
 	}
-	return driveBlock * int64(fs.volumeHdr.BlockSize)
+	if hdr.Descriptor.Kind != BTHeaderNodeKind {
+		return fmt.Errorf("invalid header node kind: %s", hdr.Descriptor.Kind)
+	}
+	if err := binary.Read(r, binary.BigEndian, &hdr.Header); err != nil {
+		return fmt.Errorf("failed to read header record: %w", err)
+	}
+	return hdr.readSizedRecords(r)
 }
 
-// readBTreeNodeAtOffset reads a B-tree node at the given offset with the given node size.
-func (fs *HFSPlus) readBTreeNodeAtOffset(offset int64, nodeSize int, forkData ForkData) (node *BTNode, err error) {
-	sr := io.NewSectionReader(fs.device, offset, int64(nodeSize))
-
-	node = &BTNode{NodeSize: nodeSize}
-	if err := binary.Read(sr, binary.BigEndian, &node.Descriptor); err != nil {
-		return nil, fmt.Errorf("failed to read node descriptor: %v", err)
+// readSizedRecords parses the end of the header node, whose layout depends on
+// the node size.
+func (hdr *BTHeaderNode) readSizedRecords(r io.Reader) error {
+	size := hdr.Header.NodeSize
+	if size < minNodeSize || size > maxNodeSize || bits.OnesCount16(size) != 1 {
+		return fmt.Errorf("invalid B-tree node size %d: want a power of two from %d to %d",
+			size, minNodeSize, maxNodeSize)
 	}
+	hdr.Map = make([]uint8, size-256)
+	for _, field := range []any{&hdr.UserDataRecord, hdr.Map, &hdr.Offsets} {
+		if err := binary.Read(r, binary.BigEndian, field); err != nil {
+			return fmt.Errorf("failed to read header node records: %w", err)
+		}
+	}
+	return nil
+}
 
+// readNode reads a node and everything below it. parentHeight is the height of
+// the index node that links to it.
+func (t *btreeReader) readNode(link uint32, parentHeight int) (*BTNode, error) {
+	if uint64(link) >= t.nodeCount {
+		return nil, fmt.Errorf("node %d is outside the %d-node fork", link, t.nodeCount)
+	}
+	if _, seen := t.visited[link]; seen {
+		return nil, fmt.Errorf("node %d was already visited: cyclic or repeated link", link)
+	}
+	t.visited[link] = struct{}{}
+
+	data := make([]byte, t.nodeSize)
+	if _, err := t.fork.ReadAt(data, int64(link)*int64(t.nodeSize)); err != nil {
+		return nil, fmt.Errorf("failed to read node %d: %w", link, err)
+	}
+	node := &BTNode{NodeSize: t.nodeSize}
+	if _, err := binary.Decode(data, binary.BigEndian, &node.Descriptor); err != nil {
+		return nil, fmt.Errorf("failed to read descriptor of node %d: %w", link, err)
+	}
+	if int(node.Descriptor.Height) >= parentHeight {
+		return nil, fmt.Errorf("node %d has height %d, not below its parent's height %d",
+			link, node.Descriptor.Height, parentHeight)
+	}
 	if node.Descriptor.Kind == BTHeaderNodeKind {
 		return node, nil // header nodes do not contain records.
 	}
-
-	// Read record offsets directly without binary.Read to avoid reflection
-	numRecords := int(node.Descriptor.NumRecords)
-	deltaBuf := make([]byte, 2*numRecords)
-	deltaOffset := offset + int64(nodeSize) - int64(2*numRecords)
-	if _, err := fs.device.ReadAt(deltaBuf, deltaOffset); err != nil {
-		return nil, fmt.Errorf("failed to read record offsets: %v", err)
+	if err := t.readRecords(node, data); err != nil {
+		return nil, fmt.Errorf("node %d: %w", link, err)
 	}
-	deltas := make([]uint16, numRecords)
-	for i := range numRecords {
-		deltas[i] = binary.BigEndian.Uint16(deltaBuf[i*2 : i*2+2])
-	}
-	slices.Reverse(deltas) // offset deltas are stored in reverse order.
-
-	offsets := make([]int64, node.Descriptor.NumRecords)
-	for i, detla := range deltas {
-		offsets[i] = offset + int64(detla)
-	}
-
-	for _, offset := range offsets {
-		var record BTRecord
-		switch node.Descriptor.Kind {
-		case BTIndexNodeKind:
-			record = &CatalogRecord{}
-			if err := record.Unmarshal(sr); err != nil {
-				return nil, fmt.Errorf("failed to read record: %v", err)
-			}
-			childOffset := fs.getNodeOffset(record.(*CatalogRecord).Link, nodeSize, forkData)
-			child, err := fs.readBTreeNodeAtOffset(childOffset, nodeSize, forkData)
-			if err != nil {
-				return nil, fmt.Errorf("failed to read child node: %v", err)
-			}
-			record.(*CatalogRecord).Child = *child
-		case BTLeafNodeKind:
-			record, err = fs.readBTRecordAt(offset)
-			if err != nil {
-				return nil, fmt.Errorf("failed to read record: %v", err)
-			}
-			// NOTE: Avoid log.Debugf here as it allocates even when disabled
-		default:
-			return nil, fmt.Errorf("unsupported node kind: %s", node.Descriptor.Kind)
-		}
-		node.Records = append(node.Records, record)
-	}
-
 	return node, nil
 }
 
-func (fs *HFSPlus) readBTRecordAt(offset int64) (record BTRecord, err error) {
-	// Read keyLength and recordType directly using ReadAt to avoid SectionReader allocation
-	var buf [4]byte
-	if _, err := fs.device.ReadAt(buf[:2], offset); err != nil {
-		return nil, fmt.Errorf("failed to read key length: %v", err)
+// readRecords parses the records of node, whose raw bytes are data.
+func (t *btreeReader) readRecords(node *BTNode, data []byte) error {
+	// Record offsets are stored in reverse order at the end of the node.
+	table := len(data) - 2*int(node.Descriptor.NumRecords)
+	if table < nodeDescriptorSize {
+		return fmt.Errorf("%d records do not fit in %d bytes", node.Descriptor.NumRecords, len(data))
 	}
-	keyLength := binary.BigEndian.Uint16(buf[:2])
-
-	// recordType is at offset + 2 (keyLength size) + keyLength
-	if _, err := fs.device.ReadAt(buf[:2], offset+2+int64(keyLength)); err != nil {
-		return nil, fmt.Errorf("failed to read record type: %v", err)
+	for end := len(data); end > table; end -= 2 {
+		offset := int(binary.BigEndian.Uint16(data[end-2 : end]))
+		if offset < nodeDescriptorSize || offset >= table {
+			return fmt.Errorf("record offset %d is outside the node's %d record bytes", offset, table)
+		}
+		record, err := t.readRecord(node.Descriptor, data[offset:table])
+		if err != nil {
+			return err
+		}
+		node.Records = append(node.Records, record)
 	}
-	recordType := RecordType(binary.BigEndian.Uint16(buf[:2]))
+	return nil
+}
 
-	// Create SectionReader only for Unmarshal (which needs io.Reader interface)
-	sr := io.NewSectionReader(fs.device, offset, 1<<63-1)
+// readRecord parses the record at the start of data, reading the child node of
+// an index record.
+func (t *btreeReader) readRecord(desc BTNodeDescriptor, data []byte) (BTRecord, error) {
+	switch desc.Kind {
+	case BTIndexNodeKind:
+		record := &CatalogRecord{}
+		if err := record.Unmarshal(bytes.NewReader(data)); err != nil {
+			return nil, fmt.Errorf("failed to read record: %w", err)
+		}
+		child, err := t.readNode(record.Link, int(desc.Height))
+		if err != nil {
+			return nil, fmt.Errorf("failed to read child node: %w", err)
+		}
+		record.Child = *child
+		return record, nil
+	case BTLeafNodeKind:
+		return readLeafRecord(data)
+	default:
+		return nil, fmt.Errorf("unsupported node kind: %s", desc.Kind)
+	}
+}
 
-	switch recordType {
+func readLeafRecord(data []byte) (BTRecord, error) {
+	// The record type follows the key, whose length does not count itself.
+	if len(data) < 2 {
+		return nil, fmt.Errorf("failed to read key length: %w", io.ErrUnexpectedEOF)
+	}
+	typeOffset := 2 + int(binary.BigEndian.Uint16(data))
+	if len(data) < typeOffset+2 {
+		return nil, fmt.Errorf("failed to read record type: %w", io.ErrUnexpectedEOF)
+	}
+
+	var record BTRecord
+	switch recordType := RecordType(binary.BigEndian.Uint16(data[typeOffset:])); recordType {
 	case HFSPlusFolderRecord:
 		record = &FolderRecord{}
-		if err := record.Unmarshal(sr); err != nil {
-			return nil, fmt.Errorf("failed to read record: %v", err)
-		}
 	case HFSPlusFileRecord:
 		record = &FileRecord{}
-		if err := record.Unmarshal(sr); err != nil {
-			return nil, fmt.Errorf("failed to read record: %v", err)
-		}
 	case HFSPlusFolderThreadRecord, HFSPlusFileThreadRecord:
 		record = &ThreadRecord{}
-		if err := record.Unmarshal(sr); err != nil {
-			return nil, fmt.Errorf("failed to read record: %v", err)
-		}
 	default:
 		return nil, fmt.Errorf("unsupported record type: %s", recordType)
 	}
-
+	if err := record.Unmarshal(bytes.NewReader(data)); err != nil {
+		return nil, fmt.Errorf("failed to read record: %w", err)
+	}
 	return record, nil
 }

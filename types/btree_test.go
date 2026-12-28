@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -376,5 +378,150 @@ func TestReadNodeCachedHonoursSealed(t *testing.T) {
 	}
 	if _, err := root.readNodeCached(bytes.NewReader(block), 0, OBJECT_TYPE_FSTREE, false); err == nil {
 		t.Fatal("readNodeCached decoded a header-less node without the sealed flag")
+	}
+}
+
+func omapIndex(oid OidT, addr uint64) OMapNodeEntry {
+	entry := OMapNodeEntry{PAddr: addr}
+	entry.Key.Oid = oid
+	return entry
+}
+
+// checkOMapLookup wants the entry of oid 7, or an error that contains want.
+func checkOMapLookup(t *testing.T, entry *OMapNodeEntry, err error, want string) {
+	t.Helper()
+	if want == "" {
+		if err != nil || entry.Key.Oid != 7 {
+			t.Fatalf("got (%v, %v), want the entry of oid 7", entry, err)
+		}
+	} else if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("got error %v, want %q", err, want)
+	}
+}
+
+func TestGetOMapEntryTraversal(t *testing.T) {
+	leaf := searchNode(0, BTNODE_LEAF, omapIndex(1, 0), omapIndex(7, 0))
+	const deep = 300
+	chain := map[uint64]BTreeNodePhys{100: leaf}
+	for level := uint64(1); level < deep; level++ {
+		chain[100+level] = searchNode(uint16(level), 0, omapIndex(1, 99+level))
+	}
+	for _, tt := range []struct {
+		name  string
+		root  BTreeNodePhys
+		nodes map[uint64]BTreeNodePhys
+		want  string
+	}{
+		{"deep tree", searchNode(deep, BTNODE_ROOT, omapIndex(1, 99+deep)), chain, ""},
+		{"shared child", searchNode(1, BTNODE_ROOT, omapIndex(1, 5), omapIndex(6, 5)),
+			map[uint64]BTreeNodePhys{5: leaf}, ""},
+		{"node links to itself", searchNode(3, BTNODE_ROOT, omapIndex(1, 5)),
+			map[uint64]BTreeNodePhys{5: searchNode(2, 0, omapIndex(1, 5))}, "cyclic tree"},
+		{"cycle of two", searchNode(3, BTNODE_ROOT, omapIndex(1, 5)), map[uint64]BTreeNodePhys{
+			5: searchNode(2, 0, omapIndex(1, 6)), 6: searchNode(2, 0, omapIndex(1, 5))},
+			"not below its parent's level 2"},
+		{"child as high as root", searchNode(1, BTNODE_ROOT, omapIndex(1, 5)),
+			map[uint64]BTreeNodePhys{5: searchNode(1, 0, omapIndex(1, 6))},
+			"not below its parent's level 1"},
+		{"empty child", searchNode(1, BTNODE_ROOT, omapIndex(1, 5)),
+			map[uint64]BTreeNodePhys{5: searchNode(0, BTNODE_LEAF)}, "no matching records"},
+		{"foreign entry", searchNode(0, BTNODE_LEAF, fsEntry(7)), nil, "not an omap entry"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := tt.root.EnableNodeCache(deep + 1); err != nil {
+				t.Fatal(err)
+			}
+			for addr, node := range tt.nodes {
+				tt.root.nodeCache.Add(addr, node)
+			}
+			entry, err := tt.root.GetOMapEntry(nil, 7, 0)
+			checkOMapLookup(t, entry, err, tt.want)
+		})
+	}
+}
+
+func objectBlock(kind, subtype objType, fill func(block []byte)) []byte {
+	block := make([]byte, NX_DEFAULT_BLOCK_SIZE)
+	binary.LittleEndian.PutUint32(block[24:], uint32(kind))
+	binary.LittleEndian.PutUint32(block[28:], uint32(subtype))
+	fill(block)
+	binary.LittleEndian.PutUint64(block, CreateChecksum(block[8:]))
+	return block
+}
+
+// omapNodeBlock encodes a non-root omap node with one record of oid 7.
+func omapNodeBlock(level uint16, flags btreeNodeFlag) []byte {
+	return objectBlock(OBJECT_TYPE_BTREE_NODE, OBJECT_TYPE_OMAP, func(block []byte) {
+		const tableSize, valueSize = 4, 16
+		binary.LittleEndian.PutUint16(block[32:], uint16(flags|BTNODE_FIXED_KV_SIZE))
+		binary.LittleEndian.PutUint16(block[34:], level)
+		binary.LittleEndian.PutUint32(block[36:], 1)
+		binary.LittleEndian.PutUint16(block[42:], tableSize)
+		binary.LittleEndian.PutUint16(block[58:], valueSize)
+		binary.LittleEndian.PutUint64(block[56+tableSize:], 7)
+	})
+}
+
+type countingReaderAt struct {
+	io.ReaderAt
+	reads int
+}
+
+func (r *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	r.reads++
+	return r.ReaderAt.ReadAt(p, off)
+}
+
+func TestGetOMapEntryChecksUncachedChild(t *testing.T) {
+	BLOCK_SIZE = NX_DEFAULT_BLOCK_SIZE
+	none := func([]byte) {}
+	damaged := objectBlock(OBJECT_TYPE_SPACEMAN, OBJECT_TYPE_INVALID, none)
+	damaged[100] ^= 1
+	for _, tt := range []struct {
+		name  string
+		child []byte
+		want  string
+	}{
+		{"leaf", omapNodeBlock(0, BTNODE_LEAF), ""},
+		{"omap that links to itself",
+			objectBlock(OBJECT_TYPE_OMAP, OBJECT_TYPE_INVALID, func(block []byte) {
+				binary.LittleEndian.PutUint64(block[48:], 1) // om_tree_oid
+			}), "want a B-tree node"},
+		{"spaceman", objectBlock(OBJECT_TYPE_SPACEMAN, OBJECT_TYPE_INVALID, none),
+			"want a B-tree node"},
+		{"node of another tree", objectBlock(OBJECT_TYPE_BTREE_NODE, OBJECT_TYPE_FSTREE, none),
+			"want a B-tree node of subtype"},
+		{"damaged block", damaged, ErrBadBlockChecksum.Error()},
+		{"leaf flag above level 0", omapNodeBlock(1, BTNODE_LEAF), "level 1 disagrees"},
+		{"level 0 without leaf flag", omapNodeBlock(0, 0), "level 0 disagrees"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := searchNode(2, BTNODE_ROOT, omapIndex(1, 1))
+			root.subtype = OBJECT_TYPE_OMAP
+			image := append(make([]byte, NX_DEFAULT_BLOCK_SIZE), tt.child...)
+			r := &countingReaderAt{ReaderAt: bytes.NewReader(image)}
+			entry, err := root.GetOMapEntry(r, 7, 0)
+			checkOMapLookup(t, entry, err, tt.want)
+			if r.reads != 1 {
+				t.Errorf("lookup read %d blocks, want 1", r.reads)
+			}
+		})
+	}
+}
+
+func TestSearchRejectsLeafFlagMismatch(t *testing.T) {
+	var omap BTreeNodePhys
+	for _, root := range []BTreeNodePhys{
+		searchNode(1, BTNODE_ROOT|BTNODE_LEAF, fsEntry(10)),
+		searchNode(0, BTNODE_ROOT, fsEntry(10)),
+	} {
+		_, err := omap.GetFSRecordsForOid(nil, root, 10, 0)
+		if err == nil || !strings.Contains(err.Error(), "disagrees with its leaf flag") {
+			t.Errorf("fs lookup error = %v", err)
+		}
+		if _, err = root.GetOMapEntry(nil, 10, 0); err == nil ||
+			!strings.Contains(err.Error(), "disagrees with its leaf flag") {
+			t.Errorf("omap lookup error = %v", err)
+		}
 	}
 }

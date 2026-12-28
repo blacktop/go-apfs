@@ -142,6 +142,38 @@ func ReadFSTreeNode(r io.ReaderAt, blockAddr uint64, sealed bool) (*Obj, error) 
 	return readObj(r, blockAddr, OBJECT_TYPE_FSTREE, sealed)
 }
 
+// readTreeNode returns the verified B-tree node of a subtype tree at blockAddr. It
+// checks the object type before the block is decoded: other object types can link
+// to further objects.
+func readTreeNode(r io.ReaderAt, blockAddr uint64, subtype objType, sealed bool) (*Obj, error) {
+	block := make([]byte, BLOCK_SIZE)
+	if _, err := r.ReadAt(block, int64(blockAddr*BLOCK_SIZE)); err != nil {
+		return nil, fmt.Errorf("failed to read block: %w", err)
+	}
+	if !sealed || !isNoHeaderBTreeNode(block) {
+		if err := checkTreeNodeType(block, subtype); err != nil {
+			return nil, err
+		}
+	}
+	return readObj(bytes.NewReader(block), 0, subtype, sealed)
+}
+
+func checkTreeNodeType(block []byte, subtype objType) error {
+	var hdr ObjPhysT
+	if _, err := binary.Decode(block, binary.LittleEndian, &hdr); err != nil {
+		return fmt.Errorf("failed to decode obj_phys_t: %w", err)
+	}
+	isNode := hdr.GetType() == OBJECT_TYPE_BTREE || hdr.GetType() == OBJECT_TYPE_BTREE_NODE
+	if isNode && hdr.GetSubType() == subtype {
+		return nil
+	}
+	if !VerifyChecksum(block) {
+		return ErrBadBlockChecksum
+	}
+	return fmt.Errorf("object has type %s and subtype %s, want a B-tree node of subtype %s",
+		hdr.GetType(), hdr.GetSubType(), subtype)
+}
+
 var zeroObjHeader [32]byte
 
 func isNoHeaderBTreeNode(block []byte) bool {

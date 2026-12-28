@@ -506,7 +506,7 @@ func (a *APFS) Copy(src, dest string) (err error) {
 	}
 	defer root.Close()
 
-	return a.copyEntries(root, entries, ".")
+	return a.copyEntries(root, entries, ".", make(map[uint64]struct{}))
 }
 
 // safeJoinPath accepts one record name. Filesystem operations must still use
@@ -519,40 +519,58 @@ func safeJoinPath(dest, name string) (string, bool) {
 }
 
 // copyEntries extracts directory records into dest, a path relative to root.
-// Subdirectories recurse by FileID, so each is listed with one lookup instead
-// of re-resolving its full path from the volume root.
-func (a *APFS) copyEntries(root *os.Root, entries []types.NodeEntry, dest string) error {
+// active holds the IDs of the directories being copied, from the source down.
+func (a *APFS) copyEntries(
+	root *os.Root, entries []types.NodeEntry, dest string, active map[uint64]struct{},
+) error {
 	for _, entry := range entries {
 		if entry.Hdr.GetType() != types.APFS_TYPE_DIR_REC {
 			continue
 		}
-		val := entry.Val.(types.JDrecVal)
-		name := entry.Key.(types.JDrecHashedKeyT).Name
-		if val.Flags != types.DT_DIR {
-			if _, ok := safeJoinPath(dest, name); !ok {
-				return fmt.Errorf("unsafe file record name %q in %s", name, dest)
-			}
-			if err := a.copyFile(root, entry, dest); err != nil {
+		if entry.Val.(types.JDrecVal).Flags == types.DT_DIR {
+			if err := a.copyDir(root, entry, dest, active); err != nil {
 				return err
 			}
 			continue
 		}
-		path, ok := safeJoinPath(dest, name)
-		if !ok {
-			return fmt.Errorf("unsafe directory record name %q in %s", name, dest)
+		name := entry.Key.(types.JDrecHashedKeyT).Name
+		if _, ok := safeJoinPath(dest, name); !ok {
+			return fmt.Errorf("unsafe file record name %q in %s", name, dest)
 		}
-		if err := root.MkdirAll(path, 0755); err != nil {
-			return fmt.Errorf("failed to create directory %s: %v", path, err)
-		}
-		children, err := a.fsOMapBtree.GetFSRecordsForOid(a.r, a.FSRootBtree, types.OidT(val.FileID), types.XidT(^uint64(0)))
-		if err != nil {
-			return fmt.Errorf("failed to get fs records for oid %#x: %v", types.OidT(val.FileID), err)
-		}
-		if err := a.copyEntries(root, children, path); err != nil {
+		if err := a.copyFile(root, entry, dest); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// copyDir extracts the directory entry names into dest. It recurses by FileID,
+// so each directory is listed with one lookup instead of re-resolving its full
+// path from the volume root. A directory inside itself is an error.
+func (a *APFS) copyDir(
+	root *os.Root, entry types.NodeEntry, dest string, active map[uint64]struct{},
+) error {
+	name := entry.Key.(types.JDrecHashedKeyT).Name
+	path, ok := safeJoinPath(dest, name)
+	if !ok {
+		return fmt.Errorf("unsafe directory record name %q in %s", name, dest)
+	}
+	// A directory record is keyed by the ID of the directory that holds it.
+	parentID, fileID := entry.Hdr.GetID(), entry.Val.(types.JDrecVal).FileID
+	active[parentID] = struct{}{}
+	defer delete(active, parentID)
+	if _, cyclic := active[fileID]; cyclic {
+		return fmt.Errorf("directory %s (oid %#x) contains itself: cyclic tree", path, fileID)
+	}
+	if err := root.MkdirAll(path, 0755); err != nil {
+		return fmt.Errorf("failed to create directory %s: %v", path, err)
+	}
+	children, err := a.fsOMapBtree.GetFSRecordsForOid(
+		a.r, a.FSRootBtree, types.OidT(fileID), types.XidT(^uint64(0)))
+	if err != nil {
+		return fmt.Errorf("failed to get fs records for oid %#x: %v", types.OidT(fileID), err)
+	}
+	return a.copyEntries(root, children, path, active)
 }
 
 func (a *APFS) copyFile(root *os.Root, rec types.NodeEntry, dest string) error {

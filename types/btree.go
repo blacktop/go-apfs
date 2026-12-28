@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strings"
 
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -885,7 +887,7 @@ func (n *BTreeNodePhys) readNodeCached(r io.ReaderAt, blockAddr uint64, subtype 
 			return node, nil
 		}
 	}
-	o, err := readObj(r, blockAddr, subtype, sealed)
+	o, err := readTreeNode(r, blockAddr, subtype, sealed)
 	if err != nil {
 		return BTreeNodePhys{}, fmt.Errorf("failed to read B-tree node at %#x: %w", blockAddr, err)
 	}
@@ -915,37 +917,73 @@ func (n *BTreeNodePhys) EnableNodeCache(size int) error {
 // GetOMapEntry returns the omap entry for a given oid
 func (n *BTreeNodePhys) GetOMapEntry(r io.ReaderAt, oid OidT, maxXid XidT) (*OMapNodeEntry, error) {
 
-	var tocEntry OMapNodeEntry
-
+	var pathBuf [8]uint64 // keeps the path of ordinary trees off the heap
+	path := pathBuf[:0]
 	node := n
 
 	for {
-		// walk entries
-		for idx, entry := range node.Entries {
-			tocEntry = entry.(OMapNodeEntry)
-			if tocEntry.Key.Oid > oid || (tocEntry.Key.Oid == oid && tocEntry.Key.Xid > maxXid) {
-				// go back one entry
-				idx--
-				if idx < 0 {
-					return nil, fmt.Errorf("no matching records exist in this B-tree")
-				}
-				tocEntry = node.Entries[idx].(OMapNodeEntry)
-				break
-			}
+		if err := node.checkLevel(); err != nil {
+			return nil, fmt.Errorf("malformed omap node: %w", err)
 		}
-		// handle leaf
-		if node.IsLeaf() {
-			if tocEntry.Key.Oid != oid || tocEntry.Key.Xid > maxXid {
-				return nil, fmt.Errorf("no matching records exist in this B-tree")
-			}
-			return &tocEntry, nil
-		}
-		child, err := n.readNodeCached(r, uint64(tocEntry.PAddr), n.subtype, false)
+		entry, err := node.floorOMapEntry(oid, maxXid)
 		if err != nil {
-			return nil, fmt.Errorf("failed to read omap child: %w", err)
+			return nil, err
+		}
+		if node.IsLeaf() {
+			if entry.Key.Oid != oid {
+				return nil, errNoOMapRecord
+			}
+			return &entry, nil
+		}
+		addr := uint64(entry.PAddr)
+		if slices.Contains(path, addr) {
+			return nil, fmt.Errorf("omap node %#x links back to itself: cyclic tree", addr)
+		}
+		path = append(path, addr)
+		child, err := n.readOMapChild(r, addr, node.Level)
+		if err != nil {
+			return nil, err
 		}
 		node = &child
 	}
+}
+
+func (n *BTreeNodePhys) readOMapChild(
+	r io.ReaderAt, addr uint64, parentLevel uint16,
+) (BTreeNodePhys, error) {
+	child, err := n.readNodeCached(r, addr, n.subtype, false)
+	if err != nil {
+		return BTreeNodePhys{}, fmt.Errorf("failed to read omap child: %w", err)
+	}
+	if child.Level >= parentLevel {
+		return BTreeNodePhys{}, fmt.Errorf("omap node %#x has level %d, not below its parent's level %d",
+			addr, child.Level, parentLevel)
+	}
+	return child, nil
+}
+
+var errNoOMapRecord = errors.New("no matching records exist in this B-tree")
+
+// floorOMapEntry returns the last entry of an omap node whose key is not above
+// (oid, maxXid).
+func (n *BTreeNodePhys) floorOMapEntry(oid OidT, maxXid XidT) (OMapNodeEntry, error) {
+	var floor OMapNodeEntry
+	found := false
+	for _, entry := range n.Entries {
+		omapEntry, ok := entry.(OMapNodeEntry)
+		if !ok {
+			return floor, fmt.Errorf("omap node holds a %T, not an omap entry", entry)
+		}
+		key := omapEntry.Key
+		if key.Oid > oid || (key.Oid == oid && key.Xid > maxXid) {
+			break
+		}
+		floor, found = omapEntry, true
+	}
+	if !found {
+		return floor, errNoOMapRecord
+	}
+	return floor, nil
 }
 
 func childOidFromIndexValue(val any, rootOid OidT, hashed bool) (OidT, error) {
@@ -982,7 +1020,19 @@ func (n *BTreeNodePhys) readChildNode(r io.ReaderAt, entry NodeEntry, maxXid Xid
 	return child, nil
 }
 
+// checkLevel checks that the leaf flag agrees with the level. Entries are decoded
+// by level, but a search stops by flag.
+func (n *BTreeNodePhys) checkLevel() error {
+	if n.IsLeaf() != (n.Level == 0) {
+		return fmt.Errorf("node level %d disagrees with its leaf flag (%t)", n.Level, n.IsLeaf())
+	}
+	return nil
+}
+
 func (n *BTreeNodePhys) checkSearchNode() error {
+	if err := n.checkLevel(); err != nil {
+		return err
+	}
 	if uint32(len(n.Entries)) != n.Nkeys {
 		return fmt.Errorf("node has %d entries but %d keys", len(n.Entries), n.Nkeys)
 	}
