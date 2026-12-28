@@ -413,6 +413,9 @@ func TestLZMADictionaryLimit(t *testing.T) {
 func TestFixtureReadAt(t *testing.T) {
 	for _, name := range []string{"test", "secure"} {
 		t.Run(name, func(t *testing.T) {
+			if name == "secure" && runtime.GOOS != "darwin" {
+				t.Skip("needs diskutil")
+			}
 			cfg := &Config{}
 			if name == "secure" {
 				cfg.Password = "password"
