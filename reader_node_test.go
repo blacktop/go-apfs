@@ -38,8 +38,8 @@ func bareReader(image []byte) *Reader {
 func TestReaderMapping(t *testing.T) {
 	keys := [][2]uint64{{3, 2}, {3, 5}, {3, 9}, {4, 1}, {7, 4}, {7, 6}}
 	r := mapFixture(keys)
-	for object := uint64(0); object < 10; object++ {
-		for transaction := uint64(0); transaction < 12; transaction++ {
+	for object := range uint64(10) {
+		for transaction := range uint64(12) {
 			want := uint64(0)
 			for i, k := range keys {
 				if k[0] == object && k[1] <= transaction {
