@@ -386,6 +386,7 @@ func rangedFixtureWith(first string, owned bool, hashType uint32, sum func([]byt
 		xattr(4, types.XATTR_SYMLINK_EA_NAME, xattrEmbedded, []byte("fixture.loctable\x00")),
 		inode(5, 0, uint16(types.REG)|0644),
 		xattr(5, types.XATTR_DECMPFS_EA_NAME, xattrStream, u64s(6, uint64(len(cmpHeader)), 0, 0, 0, 0)),
+		xattr(3, "com.example.empty", xattrEmbedded, nil),
 	}
 	if owned {
 		own(leaf[3], 0, 80)
